@@ -7,9 +7,10 @@ from pathlib import Path
 
 import torch
 
-from fedlora_lab.vision_app import VISION_METHODS, run
-from fedlora_lab.vision_data import load_data
-from fedlora_lab.vision_model import VisionTask, image_transform
+from fedlora_lab.aggregation import METHODS
+from fedlora_lab.vision.app import run
+from fedlora_lab.vision.data import load_data
+from fedlora_lab.vision.model import VisionTask, image_transform
 
 
 def main():
@@ -26,20 +27,15 @@ def main():
     )
     p.add_argument("--output", default="results/vision")
     p.add_argument(
-        "--method", nargs="+", choices=["all", *VISION_METHODS], default=["all"]
+        "--method", nargs="+", choices=["all", *METHODS], default=["all"]
     )
     p.add_argument("--dataset", choices=["cifar100", "domainnet"], default="cifar100")
     p.add_argument("--partition", choices=["gl", "sc", "patho"], default="gl")
     p.add_argument("--concentration", type=float)
     p.add_argument("--clients", type=int, default=20)
     p.add_argument("--rounds", type=int, default=10)
-    p.add_argument("--tiers", type=int, nargs=3, metavar=("ROOT", "CLUSTER", "LEAF"))
-    p.add_argument("--kmin", type=int, default=2)
-    p.add_argument("--kmax", type=int, default=5)
-    p.add_argument("--tolerance", type=float, default=0.03)
     p.add_argument("--epochs", type=int)
     p.add_argument("--adapt-epochs", type=int, default=5)
-    p.add_argument("--probe-steps", type=int, default=20)
     p.add_argument("--batch", type=int, default=16)
     p.add_argument(
         "--accumulation", type=int, default=1, help="Micro-batches per AdamW step"
@@ -74,7 +70,7 @@ def main():
     p.add_argument(
         "--save",
         action="store_true",
-        help="Save final adapters, classifier and client state",
+        help="Save final adapters and classifier",
     )
     p.add_argument(
         "--smoke",
@@ -83,8 +79,8 @@ def main():
     )
     cfg = p.parse_args()
     if cfg.smoke:
-        cfg.clients, cfg.rounds, cfg.rank, cfg.probe_steps = 8, 4, 2, 2
-        cfg.batch, cfg.device, cfg.kmin, cfg.kmax = 16, "cpu", 2, 3
+        cfg.clients, cfg.rounds, cfg.rank = 8, 4, 2
+        cfg.batch, cfg.device = 16, "cpu"
         cfg.adapt_epochs, cfg.dataset = 1, "cifar100"
     elif not cfg.model_dir or not cfg.data_dir:
         p.error("--model-dir and --data-dir are required")
@@ -102,7 +98,6 @@ def main():
         min(
             cfg.epochs,
             cfg.adapt_epochs,
-            cfg.probe_steps,
             cfg.batch,
             cfg.accumulation,
             cfg.rounds,
@@ -123,16 +118,8 @@ def main():
     if min(cfg.train_cap, cfg.test_cap) < 0:
         p.error("Sample caps must be nonnegative")
     methods = (
-        VISION_METHODS if "all" in cfg.method else tuple(dict.fromkeys(cfg.method))
+        METHODS if "all" in cfg.method else tuple(dict.fromkeys(cfg.method))
     )
-    if "hilora" in methods:
-        if cfg.tiers is None:
-            root, middle = max(1, cfg.rounds // 2), max(1, cfg.rounds * 3 // 10)
-            cfg.tiers = [root, middle, cfg.rounds - root - middle]
-        if sum(cfg.tiers) != cfg.rounds or min(cfg.tiers) < 1:
-            p.error("HiLoRA needs three positive stage budgets summing to --rounds")
-        if not 1 <= cfg.kmin <= cfg.kmax or cfg.tolerance < 0:
-            p.error("Invalid cluster limits or stopping tolerance")
     if cfg.device == "cuda" and not torch.cuda.is_available():
         p.error("CUDA is unavailable in this Python environment")
     torch.set_num_threads(1)

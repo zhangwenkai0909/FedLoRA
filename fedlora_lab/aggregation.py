@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import torch
 
-METHODS = ("fedit", "flexlora", "ffalora", "flora")
+METHODS = ("centralized", "fedit", "flexlora", "ffalora", "flora")
 
 
 def initialize(shape, rank, seed):

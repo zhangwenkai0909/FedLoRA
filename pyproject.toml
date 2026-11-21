@@ -5,20 +5,20 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fedlora-baselines"
 version = "0.1.0"
-description = "Four federated LoRA baselines on a local CPU language model"
+description = "Federated LoRA experiments for language and vision models"
 requires-python = ">=3.11"
-dependencies = ["flwr[simulation]==1.44.0", "torch==2.10.0", "transformers==4.57.6", "huggingface-hub>=0.34,<1", "pyarrow>=15", "torchvision==0.25.0", "scikit-learn>=1.4,<2"]
+dependencies = ["flwr[simulation]==1.44.0", "torch==2.10.0", "transformers==4.57.6", "huggingface-hub>=0.34,<1", "pyarrow>=15", "torchvision==0.25.0", "numpy>=1.26,<3"]
 
-[tool.setuptools]
-packages = ["fedlora_lab"]
+[tool.setuptools.packages.find]
+include = ["fedlora_lab*"]
 
 [tool.flwr.app]
 publisher = "fedlora"
-fab-include = ["fedlora_lab/*.py"]
+fab-include = ["fedlora_lab/*.py", "fedlora_lab/language/*.py", "fedlora_lab/vision/*.py"]
 
 [tool.flwr.app.components]
-serverapp = "fedlora_lab.app:server"
-clientapp = "fedlora_lab.app:client"
+serverapp = "fedlora_lab.language.app:server"
+clientapp = "fedlora_lab.language.app:client"
 
 [tool.flwr.app.config]
 method = "all"

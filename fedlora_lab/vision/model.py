@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader, Subset
 from torchvision import transforms
 from transformers import ViTConfig, ViTImageProcessor, ViTModel
 
-from .aggregation import initialize
+from ..aggregation import initialize
 
 
 class Projection(nn.Module):
@@ -16,27 +16,16 @@ class Projection(nn.Module):
         self.base = base
         self.a = nn.Parameter(torch.empty(rank, base.in_features))
         self.b = nn.Parameter(torch.empty(base.out_features, rank))
-        self.router = nn.Parameter(
-            torch.zeros(2, base.in_features), requires_grad=False
-        )
-        self.mix = False
-        self.parents = []
+        self.full_update = None
         self.offset = None
 
     def forward(self, x):
         local = F.linear(F.linear(x, self.a), self.b)
-        if self.mix:
-            a, b = self.parents[0]
-            weights = F.softmax(F.linear(x, self.router), dim=-1)
-            return (
-                self.base(x)
-                + weights[..., :1] * local
-                + weights[..., 1:] * F.linear(F.linear(x, a), b)
-            )
         value = self.base(x) + local
         if self.offset is not None:
             value = value + F.linear(x, self.offset)
-        for a, b in self.parents:
+        if self.full_update is not None:
+            a, b = self.full_update
             value = value + F.linear(F.linear(x, a), b)
         return value
 
@@ -105,30 +94,28 @@ class VisionTask(nn.Module):
 
     @torch.no_grad()
     def configure(
-        self, active, head, parents, offset, freeze_a, freeze_head, mix=False
+        self, active, head, offset=None, freeze_a=False, full_update=None
     ):
         device = self.cfg.device
         self.head.load_state_dict({k: head["head." + k] for k in ("weight", "bias")})
-        self.head.requires_grad_(not freeze_head)
         for n, p in self.layers.items():
-            p.mix = mix
-            p.router.requires_grad_(mix)
-            if mix:
-                if n + ".router" in active:
-                    p.router.copy_(active[n + ".router"])
-                else:
-                    p.router.zero_()
             p.a.copy_(active[n + ".a"])
             p.b.copy_(active[n + ".b"])
             p.a.requires_grad_(not freeze_a)
-            p.parents = [
-                (s[n + ".a"].to(device), s[n + ".b"].to(device)) for s in parents
-            ]
+            p.full_update = (
+                (full_update[n + ".a"].to(device), full_update[n + ".b"].to(device))
+                if full_update else None
+            )
             p.offset = None if not offset else offset[n].to(device)
 
     def loader(self, client, split, seed):
         ds = self.data.test if split == "test" else self.data.train
-        idx = self.data.partitions[client][split]
+        if client is None:
+            if split != "train":
+                raise ValueError("Pooled loader expects the training split")
+            idx = [i for part in self.data.partitions for i in part["train"]]
+        else:
+            idx = self.data.partitions[client][split]
         return DataLoader(
             Subset(ds, idx),
             batch_size=self.cfg.batch,
@@ -140,33 +127,25 @@ class VisionTask(nn.Module):
     def forward(self, x):
         return self.head(self.vit(pixel_values=x).last_hidden_state[:, 0])
 
-    def fit(self, client, epochs, seed, penalty=0.0, steps=0):
-        self.train()
-        torch.manual_seed(seed)
-        opt = torch.optim.AdamW(
+    def optimizer(self):
+        return torch.optim.AdamW(
             (p for p in self.parameters() if p.requires_grad),
             lr=self.cfg.lr,
             weight_decay=0.01,
         )
+
+    def fit(self, client, epochs, seed, optimizer=None):
+        self.train()
+        torch.manual_seed(seed)
+        opt = self.optimizer() if optimizer is None else optimizer
         loader = self.loader(client, "train", seed)
-        completed = 0
         accumulation = self.cfg.accumulation
-        updates_per_epoch = (len(loader) + accumulation - 1) // accumulation
-        epochs = (
-            epochs
-            if not steps
-            else (steps + updates_per_epoch - 1) // updates_per_epoch
-        )
         for _ in range(epochs):
             opt.zero_grad(set_to_none=True)
             group_samples = 0
             for index, (x, y) in enumerate(loader):
                 logits = self(x.to(self.cfg.device))
                 loss = F.cross_entropy(logits, y.to(self.cfg.device))
-                if penalty:
-                    for p in self.layers.values():
-                        for _, b in p.parents:
-                            loss = loss + penalty * (b.T @ p.b).square().sum()
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Nonfinite client loss")
                 (loss * len(y)).backward()
@@ -180,9 +159,6 @@ class VisionTask(nn.Module):
                 opt.step()
                 opt.zero_grad(set_to_none=True)
                 group_samples = 0
-                completed += 1
-                if steps and completed == steps:
-                    break
         adapters = {
             n + "." + k: getattr(p, k).detach().cpu().clone()
             for n, p in self.layers.items()

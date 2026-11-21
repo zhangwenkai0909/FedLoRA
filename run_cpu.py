@@ -7,7 +7,7 @@ from fedlora_lab.local_grid import LocalGrid, context
 from flwr.supercore.task_identity import TaskIdentity
 
 from fedlora_lab.aggregation import METHODS
-from fedlora_lab.app import client, server
+from fedlora_lab.language.app import client, server
 
 ROOT = Path(__file__).resolve().parent
 
