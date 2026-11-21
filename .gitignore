@@ -1,0 +1,24 @@
+# Python environments and build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+/build/
+/dist/
+
+# Local experiment assets, outputs and caches
+/assets/
+/data/
+/models/
+/results/
+/fedlora-autodl.tar.gz
+.cache/
+.flwr/
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
