@@ -1,1 +1,0 @@
-"""Personalized federated vision experiments."""
