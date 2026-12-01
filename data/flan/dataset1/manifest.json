@@ -1,0 +1,89 @@
+{
+  "dataset": "dataset1",
+  "revision": "cf638c11ecf931b2a3be841d3062912b855f3a8d",
+  "source_sha256": "467a71391cde38ebe7c58c85c0d09656322378a2103f63620095431d0a29bcc7",
+  "clients": [
+    {
+      "task": "glue_qqp",
+      "client_id": 0,
+      "train_file": "8/local_training_3.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "snli",
+      "client_id": 1,
+      "train_file": "8/local_training_1.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "web_nlg_en",
+      "client_id": 2,
+      "train_file": "8/local_training_5.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "fix_punct",
+      "client_id": 3,
+      "train_file": "8/local_training_6.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "cola",
+      "client_id": 4,
+      "train_file": "8/local_training_2.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "wic",
+      "client_id": 5,
+      "train_file": "8/local_training_7.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "definite_pronoun_resolution",
+      "client_id": 6,
+      "train_file": "8/local_training_0.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "trec",
+      "client_id": 7,
+      "train_file": "8/local_training_4.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    }
+  ],
+  "files": {
+    "6/train.jsonl": "4a48664ca3e55da3d98e71613aa26fc075b9bbc157297c25bd25b324adea97b7",
+    "1/train.jsonl": "c592c6fa2ecc39f1a3992fea004d8001cd2553b37c02779a9ebd1d9c6cbfe606",
+    "4/train.jsonl": "cde0f13c996f4fe5022d920c340dd861a43591d5513e02252de8cc6270dc56de",
+    "0/train.jsonl": "90b93c951b146737d2a365d142918c63a7f4a977602eae88c87fe5d3ae56a20a",
+    "7/train.jsonl": "3effe934b4678e04733b1406968b6ff297ce6dabd9008388c96f66d5c261be70",
+    "2/train.jsonl": "da254037991e0b4bfde46de4a3a3d6cb34962fb17c12f8537f8228e5c3b8c7c5",
+    "3/train.jsonl": "560eeb3ef3096480111c06151bdd1937fc76ddb7e2289c235ede0db34fa033b5",
+    "5/train.jsonl": "0b92e4dcbc7dc9c4a3b4b465c5026859e19819410064cdd37e88d084edde3d54",
+    "0/test.jsonl": "d4e0de07fbff9772a700f6e81f792d7cb84c8629031b0b8a051c24bfdfd65794",
+    "1/test.jsonl": "0ca97a2215512eae4355cb8320319b66413ea3c9afbca7b9b3931a63b3563f79",
+    "2/test.jsonl": "cbd5fd5163a9a45014d8ea8cb1ee708ea4eeaa3d811af76e9824254e67ebfefb",
+    "3/test.jsonl": "6ff56c94168122c1ac1f1805702ecd0b7276d30e29237c0c0c2e617631f66468",
+    "4/test.jsonl": "46ef91056a964b845a0d14a2e6507e686ef82453d6a045288207b8574d1eab87",
+    "5/test.jsonl": "68b2226e8936fa5b06e81163865f1f4965cc6f9c95992f1ed7d0a7de31b32def",
+    "6/test.jsonl": "53bb03096ff17d2ca2e595cf2994a13d90b776cca87932318e82dd88acde2fc2",
+    "7/test.jsonl": "6fb102ef30753296e17c725c982b434e3162df1ffa9354bdce9aa5c3aa0cdd10"
+  }
+}

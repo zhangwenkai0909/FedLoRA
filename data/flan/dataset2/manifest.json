@@ -1,0 +1,89 @@
+{
+  "dataset": "dataset2",
+  "revision": "cf638c11ecf931b2a3be841d3062912b855f3a8d",
+  "source_sha256": "1ca32c452f07968448ae5855844bdf350f580034f982c5d8088502150dcb5cde",
+  "clients": [
+    {
+      "task": "paws_wiki",
+      "client_id": 0,
+      "train_file": "8/local_training_3.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "hellaswag",
+      "client_id": 1,
+      "train_file": "8/local_training_0.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "qnli",
+      "client_id": 2,
+      "train_file": "8/local_training_1.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "word_segment",
+      "client_id": 3,
+      "train_file": "8/local_training_7.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "gigaword",
+      "client_id": 4,
+      "train_file": "8/local_training_6.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "bool_q",
+      "client_id": 5,
+      "train_file": "8/local_training_4.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "sentiment140",
+      "client_id": 6,
+      "train_file": "8/local_training_5.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    },
+    {
+      "task": "arc_easy",
+      "client_id": 7,
+      "train_file": "8/local_training_2.json",
+      "train": 300,
+      "test_file": "flan_test_200_selected_nstrict_1.jsonl",
+      "test": 200
+    }
+  ],
+  "files": {
+    "1/train.jsonl": "7721bd1312a5e27b5a9e93cc2d86beb3e97d0a8bebfa2dba3e0b4bad05546452",
+    "2/train.jsonl": "d16a53ed816df58956ffaa885dd22efc5f2f1850abdcf974b5b6d1ba30dc12ab",
+    "7/train.jsonl": "d63ea512e017a7dc0c2f954a2243fadaf05917379cb9c46a0ca102c94e6fe679",
+    "0/train.jsonl": "0799a482f5e8c8c82167587c7ed73214bc905bc7f155174c4c4b18b6a1f1fbdd",
+    "5/train.jsonl": "70057f4f0a9e7dab034496a2b8545f037dc8b791b0d6d0295c3bea8678eff0f4",
+    "6/train.jsonl": "f55e45df3067417a5a04e69a343e8b53a99ea6cd4b6a83bd6c9f530e7ec5d0c8",
+    "4/train.jsonl": "d1074df2c8c199778c4f8f5017c9fb15adfb0b00116a565a02d492db79ed7604",
+    "3/train.jsonl": "579d73d4d472c2c65d735333450bb61a439d364ad357c4d79e54a31d100fe348",
+    "0/test.jsonl": "cb8f43d121d0b88794bb3442a33b8014910319aad331b009dea2a8bd56e6b628",
+    "1/test.jsonl": "5c0b558adeb456024ededfd7f2f7117a0adeeafceee93c1bcd1cbc20fa013857",
+    "2/test.jsonl": "8079ad4406ecc8071906930f4818e31c02f48bebf3f7c2eb336d645f5d6c205a",
+    "3/test.jsonl": "39686068b4a608f282791782b419948afae2db9a8a74eed89c093b7b9f09f703",
+    "4/test.jsonl": "41005bbaeba081dd0094710de70cfc872140311414f0f6be4b1d0e97afea2203",
+    "5/test.jsonl": "77aaa5d85f785d184246db4d1b0b02fed8c4e329e2d5caa7bf0420a8ecbb9443",
+    "6/test.jsonl": "f709a55536d585b8b4f68f57c31ab7cd7e03e6c14a9a4ed246637950a2b98919",
+    "7/test.jsonl": "b794015a4511c1542f8c89671a9c20e7027c1c711a10a8ebeaa7f907f1d558c2"
+  }
+}

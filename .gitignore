@@ -9,7 +9,11 @@ __pycache__/
 
 # Local experiment assets, outputs and caches
 /assets/
-/data/
+/data/*
+!/data/flan/
+/data/flan/*
+!/data/flan/dataset1/
+!/data/flan/dataset2/
 /models/
 /results/
 .cache/

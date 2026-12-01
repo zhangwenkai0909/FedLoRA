@@ -10,7 +10,7 @@
 | `tests/test_flan.py`、`tests/test_flan_integration.py` | 验证 response/EOS/padding 掩码、训练内验证划分、LoRA 缩放与固定 A、unigram 多重集 F1；小型 Llama 集成测试逐基线比对恢复后的权重与生成结果，并验证 8×8 评价接口。 |
 | `pyproject.toml`、`README.md` | 打包新增模块，声明可选量化依赖，记录授权下载、版本固定、运行、监测和恢复方式。 |
 
-FLAN 的适配器直接使用仓库 LoRA 因子接口，不加载官方仓库内早期的 PEFT fork，也不训练 FedDPA 双适配器。
+以上为首版五基线的接入记录。当前七基线协议、FedDPA-T 与 FedALT 装配及 GPU 启动方式见 [README](../README.md)。
 
 **验证环境**：公开数据取自固定的 FedDPA 提交，两组均通过 8×300/200 校验。CPU 集成检查使用本地随机初始化的小型 Llama 因果模型和测试 tokenizer；五种方法运行训练、聚合、生成和保存。该检查验证代码路径，真实 1B Base 的授权加载、GPU 显存/吞吐、量化和正式精度需在部署实例实测。
 

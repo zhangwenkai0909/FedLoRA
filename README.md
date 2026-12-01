@@ -1,42 +1,74 @@
-# FedLoRA：Llama 3.2 1B Base + FedDPA FLAN
+# FedLoRA 单卡联邦语言实验
 
-本实验比较集中式 LoRA、FedIT、FFA-LoRA、FlexLoRA 和 FLoRA。五种方法使用同一份 Llama Base、tokenizer、指令模板和生成评测。默认训练 Dataset 1。单 GPU 顺序运行客户端，Flower 传递各端适配器；集中式方法直接训练一个模型。
+在同一份 Llama 3.2 1B Base 和 FedDPA FLAN 上比较七种方法。每个数据集各产生一张最终轮比较表，主指标为个性化性能 P 和测试时个性化性能 TTP。目标环境为 AutoDL 单张支持 BF16 的 NVIDIA GPU，Ubuntu 22.04、Python 3.12、PyTorch 2.8.0、CUDA 12.8。正式配置见 [configs/flan.toml](configs/flan.toml)。
 
-## 1. AutoDL 环境与授权模型
+## 1. 在 AutoDL 准备环境与模型
 
-使用 GPU 模式的 Ubuntu 22.04 / Python 3.12 / PyTorch 2.8.0 / CUDA 12.8 镜像。以下命令从项目根目录执行。模型和数据只在准备阶段需要联网。
+拉取私有仓库后在仓库根目录执行。代码、两组预处理好的数据和模型放系统盘，实验输出和下载缓存放数据盘。
 
 ```bash
+git clone https://github.com/zhangwenkai0909/FedLoRA.git
+cd FedLoRA
 export DISK=/root/autodl-tmp
-python -m venv --system-site-packages "$DISK/envs/fedlora"
-source "$DISK/envs/fedlora/bin/activate"
+export XDG_CACHE_HOME="$DISK/cache"
+export HF_HOME="$XDG_CACHE_HOME/huggingface"
+export PIP_CACHE_DIR="$XDG_CACHE_HOME/pip"
+python -m venv --system-site-packages /root/venvs/fedlora
+source /root/venvs/fedlora/bin/activate
 python -m pip install -e .
-python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0), torch.cuda.is_bf16_supported())'
-export HF_HOME="$DISK/hf-cache"
+python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(), torch.cuda.is_bf16_supported())'
+```
+
+用已获 Meta 授权的 Hugging Face 账号下载 Base 模型。已有相同版本的完整模型目录也可直接复制到下列位置。
+
+```bash
 hf auth login
 hf download meta-llama/Llama-3.2-1B \
   --revision 4e20de362430cd3b72f300e6b0f18e50e7166e08 \
   --include 'config.json' 'generation_config.json' 'model.safetensors' 'tokenizer*.json' 'special_tokens_map.json' \
-  --local-dir "$DISK/models/Llama-3.2-1B"
+  --local-dir /root/models/Llama-3.2-1B
+export HF_HUB_OFFLINE=1
+python run_flan.py --check --dataset dataset1
+python run_flan.py --check --dataset dataset2
 ```
 
-在 AutoDL 终端登录已获 Meta 授权的账号，使用有受限仓库读取权限的 token；已有完整快照可以直接复制。程序校验上述官方版本的权重、模型配置和 tokenizer 身份，模型缺失时提示本地路径。训练参数见 [configs/flan.toml](configs/flan.toml)。扩展到其他 Llama Base 时显式指定 `--model-name` 和 `--model-path`，代码按每层真实的 Q/V 形状初始化，包括 GQA 的非方形 V 投影。扩展模型的权重和 tokenizer 文件指纹也写入实验配置。[官方模型](https://huggingface.co/meta-llama/Llama-3.2-1B)
+启动前检查权重及 tokenizer 指纹、正式数据和输出长度。两组 JSONL 与来源清单随 Git 分发。若需从作者固定版本重建，可在一个新目录执行 `python -m fedlora_lab.flan.data prepare --dataset dataset1 --root /path/to/new-data`，随后用 `--data-root` 指定该目录。模型权重约 2.47 GB，准备好的两组数据合计约 3.2 MiB。[模型文件](https://huggingface.co/meta-llama/Llama-3.2-1B/tree/4e20de362430cd3b72f300e6b0f18e50e7166e08) · [原始数据](https://github.com/Lydia-yang/FedDPA/tree/cf638c11ecf931b2a3be841d3062912b855f3a8d/data)
 
-## 2. 官方 FLAN 数据与校验
+## 2. 启动七条基线并导出比较表
+
+先用实际 1B 模型跑 smoke。两个客户端、两轮、每端 8 条训练与 4 条测试样本，第二轮覆盖 FedDPA 私有训练和 FedALT 的其他端聚合。
 
 ```bash
-for ds in dataset1 dataset2; do
-  python -m fedlora_lab.flan.data prepare --dataset "$ds" --root "$DISK/data/flan"
-  python -m fedlora_lab.flan.data validate --dataset "$ds" --root "$DISK/data/flan"
-done
-export HF_HUB_OFFLINE=1
-python run_flan.py --check
+python run_flan.py --smoke --method all --output /root/autodl-tmp/results/smoke
 ```
 
-准备工具读取 FedDPA 提交 `cf638c11ecf931b2a3be841d3062912b855f3a8d` 的八个训练 JSON 和一个合并测试 JSONL，也可用 `--source /path/to/FedDPA` 读取本地 checkout。项目已在本机准备过的 `data/flan/` 可整体上传到数据盘。每行保留原始 `instruction`、`output`、`task`、`category`，可选 `input`。每个原训练文件只含一个任务，按任务名映射到实验 ID 并保留原文件内部顺序。测试按任务分组。检查源文件组合哈希、转换文件 SHA-256、数量、任务、空指令/答案、全组重复提示（含跨 split）；`manifest.json` 记录来源文件和对应客户端。该检查识别规范化文本重复，语义近重复需另做审计。[原始数据](https://github.com/Lydia-yang/FedDPA/tree/cf638c11ecf931b2a3be841d3062912b855f3a8d/data)
+正式运行以下命令。一个单独的输出目录对应一套协议。每条命令在同一块 GPU 上顺序训练各方法和客户端，服务端使用 Flower ServerApp，客户端使用 ClientApp，适配器通过 ArrayRecord 传输。
+
+```bash
+set -e
+OUT=/root/autodl-tmp/results/flan
+for ds in dataset1 dataset2; do
+  python run_flan.py --dataset "$ds" --method all --output "$OUT"
+done
+python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv"
+cat "$OUT/comparison.csv"
+```
+
+默认 seed 42。多种子实验可在同一 OUT 下增加 seed 43、44，分别对两个数据集重跑所有方法，命令加 `--seed 43` 或 `--seed 44`。比较器按数据集配对种子，拒绝配置差异、缺失方法、重复种子及缺失最终轮；输出 P、TTP 均值及跨种子样本标准差，单种子时标准差留空。每次启动创建独立的运行目录。中断时在原目录续跑当前方法，然后对尚未运行的方法分别使用 `--method 方法名`。避免在同一 OUT 中重复启动已完成的数据集和种子。
+
+```bash
+python run_flan.py --resume /path/to/run/round-012/checkpoint.pt
+python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
+```
+
+默认每个运行保留最近两轮可恢复的 checkpoint，先完成新一轮落盘再移除较早的权重，所有轮次保留预测和指标。可用 `--keep-checkpoints 0` 保留全部权重。单个稠密 FP32 Q/V 更新约 320 MiB；在 50 GB 数据盘上建议保留默认值，并在增加种子前检查剩余空间。恢复会核对方法、模型、数据、运行环境与代码版本，支持用参数重新指定模型和数据目录。
+
+## 3. 数据、模型和公平预算
+
+每组数据有 8 个客户端，每端对应一个任务，保留作者的 300 条训练与 200 条测试样本及各自顺序。每组共 2,400 条训练与 1,600 条测试。两组独立训练、独立报告。验证集占比为 0，按预先指定的最终轮比较。
 
 | 客户端 | Dataset 1 | Dataset 2 |
-|---:|---|---|
+|---|---|---|
 | 0 | glue_qqp | paws_wiki |
 | 1 | snli | hellaswag |
 | 2 | web_nlg_en | qnli |
@@ -46,62 +78,39 @@ python run_flan.py --check
 | 6 | definite_pronoun_resolution | sentiment140 |
 | 7 | trec | arc_easy |
 
-每组 8 个客户端，每端 300 条训练和 200 条测试，共 2,400 / 1,600 条。集中式合并八端训练分区；联邦方法每端仅访问本端训练分区。默认 `--validation-ratio 0`，验证损失记为 null；非零时按 `seed + client_id` 从本端训练数据留出，实际数量记录于 `budget.json`。
-
-## 3. 指令、模型与优化预算
-
-模型为约 1.24B 参数的 Llama 3.2 1B 预训练 Base。冻结骨干和输出头，每层 Q/V 插入 LoRA。正式默认 r=8、α=16、dropout=0.05、无可训练 bias。16 层、隐藏宽度 2048、V 输出宽度 512 时，普通方法每端可训练 851,968 个参数，FFA-LoRA 仅训练 B，为 327,680 个。日志逐端实测可训练量；异构 Rank 使用实际客户端值。
-
-使用官方 `alpaca_short` 模板。依次写入 `### Instruction:`、可选的 `### Input:` 和 `### Response:` 段，每个标题后换行，段之间空一行。训练和生成共用同一提示构造器。训练右填充，生成左填充；从 tokenizer 读取 EOS、pad（缺少 pad 则使用 EOS）。Causal LM 交叉熵仅统计移位后的答案 token 和真实 EOS。提示和 padding 标记为 -100。超长时保留答案和终止符、截短提示左侧；若答案本身过长，保留答案前缀与 EOS。生成时输入仅含提示，解码仅取新生成部分。[官方模板](https://github.com/Lydia-yang/FedDPA/blob/cf638c11ecf931b2a3be841d3062912b855f3a8d/code/templates/alpaca_short.json)
-
-| 选项 | 默认协议 |
+| 配置 | 正式默认值 |
 |---|---|
-| 参与 | 8 端，每轮全部参与，按 ID 顺序模拟，种子 42 |
-| 联邦预算 | 20 轮，每轮每端 10 个 epoch |
-| 批量 | micro-batch 4，累积 8，名义有效 batch 32。每个 epoch 的尾组单独更新，按实际有效答案 token 数归一 |
-| 优化 | AdamW，学习率 0.0003，固定调度，betas=(0.9, 0.999)，eps=1e-8，weight decay=0，梯度范数裁剪 1 |
-| 上下文与精度 | 训练最多 512 token，开启 gradient checkpointing。CUDA 优先 BF16，不支持时切换 FP16。LoRA 前向与骨干使用相应计算精度，优化器更新 FP32 主参数。FP16 使用动态损失缩放 |
-| 可选量化 | 默认 `none`。要单独试验，先安装 `python -m pip install -e '.[quantized]'`，再显式传 `--quantization 4bit` 或 `8bit`。量化与非量化单独报告 |
-| `paper_aligned` | 联邦采用上述 20×10，集中式在合并数据上连续训练 50 个 epoch，20 个评测/保存点共享同一优化器。原始完整划分下，集中式 3,750 步，联邦各端合计 16,000 步 |
-| `compute_matched` | 集中式总优化步数等于各客户端每轮步数之和乘轮数，包含尾批；同例中集中式也是 16,000 步。该口径对齐更新次数，另记实际有效 token 数 |
-| 生成 | 默认确定性 beam search（4 beams），基础上限 128。数据准备审计发现 Dataset 1 测试答案最长 104 个空白分词、646 个字符。实际 token 数以指定 tokenizer 为准，启动时扫描两种 split 并记录最大值；默认取 max(128, 训练集中最长答案 token 数含 EOS)，不根据测试答案修改上限。可显式指定 `--generation-tokens`，各方法须一致；预测日志标记触顶样本 |
+| 模型 | 约 1.24B 参数，16 层，隐藏维度 2048，冻结基座和输出头，BF16、无量化、梯度检查点 |
+| LoRA | 每层 q_proj、v_proj；rank 8、α 16、dropout 0.05。A 高斯初始化，方差 1/in_features；B 初始为零；适配器主参数 FP32 |
+| SFT | alpaca_short 提示，训练上下文上限 512，仅答案与 EOS 参与 token 平均交叉熵 |
+| 优化器 | AdamW、恒定学习率 0.0003、weight decay 0、梯度裁剪 1 |
+| 联邦预算 | 全员参与，20 轮，每端每轮 10 epoch，micro-batch 4、累积 5、有效 batch 20 |
+| 集中式预算 | compute_matched，合并训练池并保留优化器；20 个评估点。每条基线每组均为 24,000 次优化更新、480,000 次训练样本访问 |
+| 生成 | 确定性 4-beam，开启 KV cache；每组上限为 max(128, 该组训练答案最大 token 数含 EOS)，对同组所有方法固定 |
 
-FedIT 分别加权平均 A/B；FFA 固定 A，仅下发和上传 B；FlexLoRA 聚合加权 BA 并按端秩分解，评估使用完整聚合增量；FLoRA 保留堆叠和历轮累计增量，不截断回 r=8。服务器聚合使用实际训练样本数加权。在异构 FlexLoRA 中按 α/r 换算 B 的单位，使服务器的聚合结果等于真实缩放增量的加权和。单机全参与 FLoRA 各端收到相同的栈，同步后的共同基座增量缓存一次。每次本地训练重新初始化优化器和本端适配器状态。集中式跨评测点保留优化器。[基线代码](fedlora_lab/baselines) · [FedDPA 论文](https://arxiv.org/abs/2403.19211)
+训练样本数能被有效 batch 整除，每端每轮 150 步。FedDPA 的两个阶段共享这 150 步。七种方法的训练步数和数据曝光量一致，参数量、推理开销和通信量由各方法决定。可选的 `paper_aligned`（集中式 50 epoch）、异构 FlexLoRA 秩、量化和其他覆盖项应在独立输出目录中运行。
 
-## 4. 训练、断点恢复和独立评估
+## 4. 基线装配
 
-```bash
-# 加载真实本地 Base，2 端 × 8 条训练 / 4 条测试，1 轮、1 epoch，逐条验证五种方法
-python run_flan.py --smoke --method all
+| 方法名 | 本地训练、通信与部署模型 |
+|---|---|
+| centralized | 汇总全部训练数据，训练一个 LoRA，跨评估点保留 AdamW 状态。 |
+| fedit | 客户端训练 A/B，服务器按训练样本数分别平均两个因子。 |
+| ffalora | A 由共同种子固定，仅训练和传输 B。 |
+| flexlora | 聚合加权 BA，向各端下发适配其秩的 SVD 因子；评估使用完整加权更新。主比较使用同构 rank 8。 |
+| flora | 堆叠客户端因子并累积各轮的完整更新，全局评估保留历史。 |
+| feddpa | FedDPA-T。第 1 轮训练共享 LoRA；其后先固定上轮全局分支，以 0.5 权重训练持续保留的本地分支 75 步，再独立训练共享分支 75 步，仅上传共享分支。推理时按论文 §4.3 使用全局适配器对指令取末 token 表示，对每个测试输入从本端训练集确定性抽取 5 条指令，以平均余弦相似度限制到 [0,1] 再乘 0.5，得到本地分支权重。固定抽样确保重新评估一致。 |
+| fedalt | 每端跨轮保留本地 LoRA 和每个 Q/V 投影的无偏置双路 token 路由器。训练本地分支和路由器，冻结 RoTW。只上传本地 A/B；服务器分别平均其余 7 端的 A/B 并发回，首轮 RoTW 增量为零。部署本端适配器、私有路由器与本轮新聚合的 RoTW。 |
 
-# Dataset 1 完整协议。all 依次运行五种方法，可改用单个算法名
-python run_flan.py --method all --dataset dataset1 --budget paper_aligned
-# 相同计算步数的独立对照
-python run_flan.py --method all --dataset dataset1 --budget compute_matched
-# Dataset 2；异构 FlexLoRA 另建实验
-python run_flan.py --method fedit --dataset dataset2
-python run_flan.py --method flexlora --flex-ranks 4 4 8 8 8 8 16 16
+一个 rank-8 LoRA 有 851,968 个参数，FFA-LoRA 每端训练 327,680 个；FedALT 每端另训练 131,072 个路由器参数。FedDPA 保留两套适配器，分阶段更新。这是统一 1B/FLAN 预算上的算法比较；FedDPA 的阶段步数按统一预算分配，原作者的运行脚本可对两个阶段分别给完整预算。[FedDPA 论文](https://arxiv.org/abs/2403.19211) · [FedDPA 作者实现](https://github.com/Lydia-yang/FedDPA/tree/cf638c11ecf931b2a3be841d3062912b855f3a8d/code) · [FedALT 论文](https://arxiv.org/abs/2503.11880) · [FedALT 作者实现](https://github.com/WttDayDayKing/FedALT/tree/646a8468214c38db7d48c5428bdf4d0cf2cc9361)
 
-# 将 CKPT 设置为日志打印的实验目录内、最新已完成轮次的 checkpoint.pt
-python run_flan.py --resume "$CKPT"
-python run_flan.py --evaluate "$CKPT"
-```
+## 5. 指标与结果文件
 
-默认结果目录为 `/root/autodl-tmp/results/flan`，可用 `--output` 覆盖；设备支持 `--device cuda:0`，种子、轮数、秩等见 `python run_flan.py --help`。配置文件可通过 `--config` 替换。每轮完整保存后再发布目录，中途退出从上一完整轮恢复；集中式优化器、FP16 scaler、服务器完整增量、FLoRA 最新栈及客户端已应用的共同基座一并保存。移动数据或模型路径可显式覆盖，恢复会核对配置与资产身份。检查点包含 FP32 稠密 Q/V 增量：1B 每个完整增量约 320 MiB，保留五种方法全部 20 轮需预留数十 GiB 数据盘空间。正式训练前先测本机耗时、磁盘与显存。
+每轮的 `evaluation.json` 含 `cross_client_matrix`、`P`、`TTP`。矩阵第 i 行第 j 列是部署给客户端 i 的模型在任务 j 上的平均 ROUGE-1 F1。先按样本算多重集 unigram F1，再在任务内求平均。分数 0–1，文本转小写，提取 ASCII 字母和数字词，无词干化。
 
-## 5. 指标、日志与个性化扩展
+- **P** 为 8 个对角元素的等权平均。**TTP** 为全部 64 个元素的等权平均，包含本地任务。结果文件还保存最差客户端和对角线总体标准差。
+- 前五种共享模型只需生成一次 1,600 条预测，同一行扩展为 8 行，P 与 TTP 相等。个性化模型逐端对所有任务推理，每完整轮生成 12,800 条预测。FedDPA 的共享预热轮复用共享模型评估。
+- `config.json` 记录配置、模型与数据哈希、代码与运行环境；`budget.json` 记录步数、样本数与秩；`round.json` 记录训练损失、token、步数、参数量、通信字节、耗时与 GPU 峰值；`predictions.jsonl` 记录模型端、任务端、预测、参考答案及分数。
+- `comparison.csv` 是最终横向比较入口。两个数据集分别解释，同一数据集同时查看 P 和 TTP。论文原表使用的骨干、训练预算和 ROUGE 汇总口径可能不同。
 
-- `config.json` 与 `budget.json` 记录实验协议、资产哈希、运行库、设备、精度、答案长度、各端实际样本数及计划优化步数。
-- `round-XXX/round.json` 记录各端训练损失、验证损失、有效 token 数、优化步数、实际可训练参数、上下行 ArrayRecord 字节、训练耗时；轮级记录聚合时间、完整全局增量的逐层数值秩（PyTorch FP32 默认容差）、CUDA 峰值分配字节。集中式训练通信为 0。模型首次部署、原始数据集中收集、评估生成和检查点 I/O 独立于训练通信量。
-- `predictions.jsonl` 逐样本保存轮次、客户端、任务、预测、参考答案和 ROUGE-1。`evaluation.json` 保存逐端均值、八端等权均值、最差端和端间总体标准差。分数为 0–1。归一化使用小写 ASCII 字母/数字 unigram，多重集重合计算逐例 **F1**，无词干化，空预测得 0。FedDPA 官方脚本调用 T5 的 ROUGE；T5 实现报告 bootstrap 中位 F-measure ×100。本项目采用确定性逐例算术平均，模型、解码上限及统计口径均须随结果说明。[官方评测脚本](https://github.com/Lydia-yang/FedDPA/blob/cf638c11ecf931b2a3be841d3062912b855f3a8d/code/metric.py) · [T5 实现](https://github.com/google-research/text-to-text-transfer-transformer/blob/main/t5/evaluation/metrics.py)
-- 同一全局模型对八端分别评估，标记为 `global`。未来方法可向 [evaluate](fedlora_lab/flan/evaluation.py) 传 `activate(i)` 回调来加载第 i 个个性化模型，依次评估全部客户端，生成“模型端 × 测试端”矩阵，对角线为本地性能。可选 `local_scores[i]` 应来自相同划分、种子、预算和生成协议的独立本地模型；程序报告对角线相对该控制的逐端增益、平均增益和严格负增益比例。本阶段未添加本地控制或后适配算法。
-- 重复实验可使用下面的命令。汇总器只接受相同配置、不同种子的正式运行，给出最终一轮宏平均 ROUGE-1 的跨种子均值和样本标准差。
-
-```bash
-for seed in 42 43 44; do
-  python run_flan.py --method fedit --seed "$seed" --output "$DISK/results/flan-repeats"
-done
-python -m fedlora_lab.flan.summarize "$DISK"/results/flan-repeats/fedit-*
-```
-
-接口变更和验证范围见[修改记录](docs/flan-changes.md)。
+离线回归命令为 `python -m unittest discover -s tests -v`。测试临时创建随机小型 Llama，覆盖七种方法的训练、聚合、生成、断点恢复和独立重评。真实 1B 的显存、吞吐和分数以 AutoDL 实测为准。

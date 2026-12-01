@@ -6,7 +6,7 @@ import torch
 from .baselines import BASELINES
 from .lora import initialize
 
-METHODS = tuple(BASELINES)
+METHODS = (*BASELINES, "feddpa", "fedalt")
 
 
 @dataclass

@@ -25,7 +25,7 @@ DATA = ROOT / "data/flan"
 
 @unittest.skipUnless((DATA / "dataset1/manifest.json").is_file(), "prepare Dataset 1 in data/flan")
 class IntegrationTest(unittest.TestCase):
-    def test_five_methods_resume_and_personal_matrix(self):
+    def test_seven_methods_resume_and_personal_matrix(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             tmp = Path(tmp)
             path = tmp / "model"
@@ -59,6 +59,7 @@ class IntegrationTest(unittest.TestCase):
             cfg.update(
                 smoke=True,
                 device="cpu",
+                precision="fp32",
                 model_path=str(path),
                 model_name="test-fixture",
                 data_root=str(DATA),
@@ -66,7 +67,7 @@ class IntegrationTest(unittest.TestCase):
                 rounds=2,
                 max_length=32,
                 generation_tokens=2,
-                beams=1,
+                beams=2,
                 auto_length=False,
                 flex_ranks=[],
                 budget="compute_matched",
@@ -75,6 +76,14 @@ class IntegrationTest(unittest.TestCase):
             for folder in (tmp / "results").iterdir():
                 method = json.loads((folder / "config.json").read_text())["algorithm"]
                 final = folder / "round-002"
+                scores = json.loads((final / "evaluation.json").read_text())
+                matrix = scores["cross_client_matrix"]
+                self.assertAlmostEqual(scores["P"], sum(row[i] for i, row in enumerate(matrix)) / 2)
+                self.assertAlmostEqual(scores["TTP"], sum(map(sum, matrix)) / 4)
+                if method in ("fedalt", "feddpa"):
+                    self.assertEqual(scores["evaluation"], "personalized")
+                else:
+                    self.assertEqual(matrix[0], matrix[1])
                 original = folder / "uninterrupted"
                 final.rename(original)
                 run(SimpleNamespace(**cfg), [method], folder / "round-001/checkpoint.pt", None)
@@ -84,6 +93,13 @@ class IntegrationTest(unittest.TestCase):
                     )
                 state = torch.load(final / "checkpoint.pt", weights_only=True)
                 expected = torch.load(original / "checkpoint.pt", weights_only=True)
+                if method in ("fedalt", "feddpa"):
+                    self.assertEqual(set(state["private"]), {0, 1})
+                    torch.testing.assert_close(state["private"], expected["private"], atol=0, rtol=0)
+                    torch.testing.assert_close(state["peers"], expected["peers"], atol=0, rtol=0)
+                if method == "fedalt":
+                    torch.testing.assert_close(state["peers"][0], state["private"][1]["local"])
+                    self.assertTrue(state["private"][0]["routers"])
                 for name, triple in state["layers"].items():
                     for actual, wanted in zip(triple, expected["layers"][name], strict=True):
                         torch.testing.assert_close(actual, wanted, rtol=0, atol=0)

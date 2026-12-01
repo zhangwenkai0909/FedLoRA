@@ -17,7 +17,7 @@ from flwr.serverapp import ServerApp
 from flwr.supercore.task_identity import TaskIdentity
 
 from ..aggregation import LayerState
-from ..baselines import centralized
+from ..baselines import centralized, fedalt, feddpa
 from ..local_grid import LocalGrid, context
 from .data import TASKS, select_splits, validate
 from .evaluation import evaluate
@@ -50,12 +50,15 @@ class Experiment:
         self.val = [
             [encode(task.tokenizer, r, cfg.max_length) for r in c["validation"]] for c in data
         ]
+        self.train_rows = [c["train"] for c in data]
+        self.private = {}
+        self.peers = [{} for _ in data]
         self.tests = [c["test"] for c in data]
         self.ranks = (
             cfg.flex_ranks if method == "flexlora" and cfg.flex_ranks else [cfg.rank] * cfg.clients
         )
         self.layers = {
-            n: LayerState(p.shape, cfg.seed + j, torch.zeros(p.shape))
+            n: LayerState(p.shape, cfg.seed + j, torch.zeros(p.shape) if method != "fedalt" else torch.empty(0))
             for j, (n, p) in enumerate(task.layers.items())
         }
         if max(self.ranks) > min(min(layer.shape) for layer in self.layers.values()):
@@ -100,11 +103,17 @@ class Experiment:
                 k: v * (rank / cfg.rank) if k.endswith(".b") else v for k, v in payload.items()
             }
         base = self.offset(self.merged) if self.merged else None
-        self.task.configure(payload, rank, seed, fixed, base)
         start = time.perf_counter()
-        loss, tokens = self.task.train(
-            self.train[i], self.local_steps[i], cfg.seed + 10000 * self.round + i
-        )
+        steps = self.local_steps[i]
+        train_seed = cfg.seed + 10000 * self.round + i
+        if self.method == "feddpa":
+            update, loss, tokens = feddpa.train(self, i, payload, steps, train_seed)
+        elif self.method == "fedalt":
+            update, loss, tokens = fedalt.train(self, i, payload, steps, train_seed)
+        else:
+            self.task.configure(payload, rank, seed, fixed, base)
+            loss, tokens = self.task.train(self.train[i], steps, train_seed)
+            update = self.task.factors(fixed)
         metrics = dict(
             train_loss=loss,
             tokens=tokens,
@@ -116,7 +125,7 @@ class Experiment:
         if val is not None:
             metrics["validation_loss"] = val
         reply = RecordDict(
-            {"arrays": ArrayRecord(self.task.factors(fixed)), "metrics": MetricRecord(metrics)}
+            {"arrays": ArrayRecord(update), "metrics": MetricRecord(metrics)}
         )
         return Message(reply, reply_to=msg)
 
@@ -146,11 +155,12 @@ class Experiment:
     def federate(self):
         updates, logs = [], []
         weights = [len(r) / sum(map(len, self.train)) for r in self.train]
+        aggregate_method = "fedit" if self.method == "feddpa" else self.method
         for i, rank in enumerate(self.ranks):
-            payload = {
+            payload = self.peers[i] if self.method == "fedalt" else {
                 f"{n}.{k}": v.contiguous()
                 for n, s in self.layers.items()
-                for k, v in s.dispatch(self.method, rank).items()
+                for k, v in s.dispatch(aggregate_method, rank).items()
             }
             arrays = ArrayRecord(payload)
             rec = RecordDict({"arrays": arrays})
@@ -181,20 +191,44 @@ class Experiment:
                 }
             )
         start = time.perf_counter()
+        if self.method == "fedalt":
+            self.peers = fedalt.other_clients(updates)
+            return logs, time.perf_counter() - start
         for n, s in self.layers.items():
             keys = ["b"] if self.method == "ffalora" else ["a", "b"]
-            s.aggregate(self.method, [{k: u[n + "." + k] for k in keys} for u in updates], weights)
+            s.aggregate(aggregate_method, [{k: u[n + "." + k] for k in keys} for u in updates], weights)
             if self.method == "flexlora":
                 # The dense delta retains the full evaluation model.
                 s.a = s.a[: max(self.ranks)].contiguous().clone()
                 s.b = s.b[:, : max(self.ranks)].contiguous().clone()
         return logs, time.perf_counter() - start
 
+    def score(self, folder):
+        def activate(i):
+            if self.method == "fedalt":
+                fedalt.activate(self, i, self.peers[i])
+            elif i in self.private:
+                self.task.configure_pair(self.private[i], shared, self.cfg.seed, weight=1.0)
+                return feddpa.InstanceMixer(self, i)
+            else:
+                self.global_model()  # FedDPA warm-up round has only a shared adapter.
+
+        shared = {}
+        if self.method == "feddpa":
+            shared = {f"{n}.{k}": getattr(s, k) for n, s in self.layers.items() for k in ("a", "b")}
+        personal = self.method == "fedalt" or (self.method == "feddpa" and bool(self.private))
+        if not personal:
+            self.global_model()
+        return evaluate(self.task, self.tests, folder, self.metadata(),
+                        activate=activate if personal else None)
+
     def restore(self, checkpoint):
         self.completed = checkpoint["round"]
         self.round = self.completed
         for n, s in self.layers.items():
             s.a, s.b, s.delta = checkpoint["layers"][n]
+        self.private = checkpoint.get("private", {})
+        self.peers = checkpoint.get("peers", self.peers)
         self.merged = checkpoint["client_base"]
         self.merged_version = checkpoint["client_version"]
         self.opt_state, self.scaler_state = checkpoint["optimizer"], checkpoint["scaler"]
@@ -205,16 +239,15 @@ class Experiment:
             if self.task.device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             logs, elapsed = centralized.train_round(self) if self.method == "centralized" else self.federate()
-            self.global_model()
             destination = self.folder / f"round-{self.round:03d}"
             with tempfile.TemporaryDirectory(dir=self.folder) as scratch:
                 stage = Path(scratch) / "complete"
                 stage.mkdir()
-                result = evaluate(self.task, self.tests, stage, self.metadata())
+                result = self.score(stage)
                 # Numerical rank of the complete deployed update, including FLoRA history.
                 ranks = {
                     n: int(torch.linalg.matrix_rank(s.delta.to(self.task.device)).item())
-                    for n, s in self.layers.items()
+                    for n, s in self.layers.items() if self.method != "fedalt"
                 }
                 peak = torch.cuda.max_memory_allocated() if self.task.device.type == "cuda" else 0
                 dump(
@@ -226,10 +259,12 @@ class Experiment:
                         "global_numerical_rank": ranks,
                         "peak_gpu_memory": peak,
                         "mean_rouge1": result["mean_rouge1"],
+                        "P": result["P"], "TTP": result["TTP"],
                     },
                 )
                 torch.save(
                     dict(
+                        private=self.private, peers=self.peers,
                         round=self.round,
                         signature=self.signature,
                         layers={n: (s.a, s.b, s.delta) for n, s in self.layers.items()},
@@ -241,6 +276,9 @@ class Experiment:
                     stage / "checkpoint.pt",
                 )
                 stage.rename(destination)
+            if self.cfg.keep_checkpoints > 0 and self.round > self.cfg.keep_checkpoints:
+                old = self.folder / f"round-{self.round - self.cfg.keep_checkpoints:03d}" / "checkpoint.pt"
+                old.unlink(missing_ok=True)
             print(f"{destination}: ROUGE-1 {result['mean_rouge1']:.4f}", flush=True)
 
 
@@ -384,9 +422,8 @@ def run(cfg, methods, resume, evaluation, inspect=False):
             )
         print(f"Experiment: {folder}", flush=True)
         if evaluation:
-            experiment.global_model()
             target = Path(tempfile.mkdtemp(prefix="eval-", dir=folder))
-            evaluate(task, experiment.tests, target, experiment.metadata())
+            experiment.score(target)
             print(target)
         else:
             if resume and (folder / f"round-{experiment.completed + 1:03d}").exists():

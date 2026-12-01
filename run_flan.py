@@ -33,6 +33,7 @@ def main():
         "max-length",
         "generation-tokens",
         "beams",
+        "keep-checkpoints",
     ):
         p.add_argument("--" + key, type=int)
     for key in ("alpha", "lr", "weight-decay", "clip-norm", "dropout", "validation-ratio"):
@@ -62,7 +63,7 @@ def main():
             p.error("Checkpoint belongs to another method")
         method = saved["algorithm"]
         config = {
-            k: saved[k] for k in (*settings["experiment"], "smoke", "auto_length", "flex_ranks")
+            k: saved.get(k, settings["experiment"].get(k)) for k in (*settings["experiment"], "smoke", "auto_length", "flex_ranks")
         }
         if args.keys() - {"model_path", "data_root", "output"}:
             p.error(
@@ -80,6 +81,9 @@ def main():
             config.update(settings["smoke"])
     config.update(args)
     cfg = SimpleNamespace(**config)
+    if (cfg.keep_checkpoints < 0 or not 0 < cfg.dpa_max_weight <= 1
+            or not 0 < cfg.dpa_local_weight < 1 or cfg.dpa_references < 1):
+        p.error("Invalid checkpoint retention or FedDPA settings")
     if cfg.optimizer != "adamw" or cfg.scheduler != "constant":
         p.error("Only AdamW with constant learning rate is implemented")
     if cfg.clients != (2 if cfg.smoke else 8):

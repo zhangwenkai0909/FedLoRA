@@ -31,8 +31,7 @@ def evaluate(task, splits, folder, metadata, *, activate=None, local_scores=None
     try:
         with (folder / "predictions.jsonl").open("w") as log:
             for owner in range(len(splits)) if activate else [None]:
-                if activate:
-                    activate(owner)
+                mixer = activate(owner) if activate else None
                 model.eval()
                 scores = []
                 for client, rows in enumerate(splits):
@@ -46,6 +45,8 @@ def evaluate(task, splits, folder, metadata, *, activate=None, local_scores=None
                         inputs = tok.pad({"input_ids": ids}, padding=True, return_tensors="pt").to(
                             task.device
                         )
+                        if mixer is not None:
+                            mixer.prepare(batch, client, begin)
                         outputs = model.generate(
                             **inputs,
                             do_sample=False,
@@ -105,12 +106,14 @@ def evaluate(task, splits, folder, metadata, *, activate=None, local_scores=None
         **metadata,
         "evaluation": "personalized" if activate else "global",
         "clients": records,
+        "P": statistics.mean(values),
+        "TTP": statistics.mean(statistics.mean(row) for row in matrix),
+        "cross_client_matrix": matrix if activate else [matrix[0] for _ in splits],
         "mean_rouge1": statistics.mean(values),
         "worst_rouge1": min(values),
         "std_rouge1": statistics.pstdev(values),
     }
     if activate:
-        result["cross_client_matrix"] = matrix
         if local_scores is not None:
             gains = [x - y for x, y in zip(values, local_scores, strict=True)]
             result.update(

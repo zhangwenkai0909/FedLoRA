@@ -47,6 +47,8 @@ class Projection(nn.Module):
         self.shape = (base.out_features, base.in_features)
         self.offset = None
         self.a = self.b = None
+        self.peer_a = self.peer_b = self.router = None
+        self.local_weight = 1.0
 
     def forward(self, x):
         y = self.base(x)
@@ -54,7 +56,17 @@ class Projection(nn.Module):
             y = y + F.linear(x, self.offset.to(x.dtype))
         if self.a is not None:
             h = F.dropout(x, self.dropout, training=self.training)
-            y = y + self.scale * F.linear(F.linear(h, self.a.to(x.dtype)), self.b.to(x.dtype))
+            local = F.linear(F.linear(h, self.a.to(x.dtype)), self.b.to(x.dtype))
+            if self.peer_a is not None:
+                peer = F.linear(F.linear(h, self.peer_a), self.peer_b)
+                if self.router is None and self.training:
+                    peer = peer.detach()  # FedDPA-T stops the shared branch in the private phase.
+                weight = self.local_weight
+                if self.router is not None:
+                    logits = F.linear(x, self.router.to(x.dtype))
+                    weight = logits.float().softmax(-1)[..., 1:].to(x.dtype)
+                local = local * weight + peer * (1 - weight)
+            y = y + self.scale * local
         return y
 
 
@@ -125,7 +137,9 @@ class Task:
 
     def configure(self, factors, rank, seed, fixed_a=False, offset=None):
         for n, (name, layer) in enumerate(self.layers.items()):
-            layer.a = layer.b = None
+            layer.a = layer.b = layer.router = None
+            layer.peer_a = layer.peer_b = None
+            layer.local_weight = 1.0
             layer.offset = None if offset is None else offset[name].to(self.device, self.dtype)
             if rank:
                 a, b = initialize(layer.shape, rank, seed + n)
@@ -135,6 +149,23 @@ class Task:
                 layer.b = nn.Parameter(factors.get(name + ".b", b).to(self.device).clone())
                 layer.scale = self.cfg.alpha / rank
                 layer.dropout = self.cfg.dropout
+
+    def configure_pair(self, local, peer, seed, *, weight=None, routers=None):
+        """The primary branch is trainable. Peer factors stay frozen on the device."""
+        self.configure(local, self.cfg.rank, seed)
+        for j, (name, layer) in enumerate(self.layers.items()):
+            a, b = initialize(layer.shape, self.cfg.rank, self.cfg.seed + j)
+            layer.peer_a = peer.get(name + ".a", a).to(self.device, self.dtype)
+            layer.peer_b = peer.get(name + ".b", b).to(self.device, self.dtype)
+            if routers is None:
+                layer.local_weight = weight
+            else:
+                route = routers.get(name)
+                if route is None:
+                    rng = torch.Generator().manual_seed(seed + j)
+                    bound = layer.shape[1] ** -0.5
+                    route = torch.empty(2, layer.shape[1]).uniform_(-bound, bound, generator=rng)
+                layer.router = nn.Parameter(route.to(self.device).clone())
 
     def factors(self, fixed_a=False):
         return {
