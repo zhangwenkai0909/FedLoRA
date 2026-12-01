@@ -42,17 +42,46 @@ python run_flan.py --check --dataset dataset2
 python run_flan.py --smoke --method all --output /root/autodl-tmp/results/smoke
 ```
 
-正式运行以下命令。一个单独的输出目录对应一套协议。每条命令在同一块 GPU 上顺序训练各方法和客户端，服务端使用 Flower ServerApp，客户端使用 ClientApp，适配器通过 ArrayRecord 传输。
+### AutoDL 后台训练、监控与自动关机
+
+通过 VS Code 或 SSH 登录 AutoDL 后，在仓库根目录执行 `tmux new -s fedlora`。如果未安装 tmux，先执行 `apt-get update && apt-get install -y tmux`。随后在新会话的 Bash 终端运行下面的整段命令。两个数据集和七条基线共用一张 GPU 顺序执行；每次启动都会在数据盘创建独立结果目录。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/)
+
+需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。默认值 `0` 适合调试或实例上还有其他作业的情况。两组训练和比较表写入都成功后，才会执行 AutoDL 的关机命令。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
 
 ```bash
-set -e
-OUT=/root/autodl-tmp/results/flan
-for ds in dataset1 dataset2; do
-  python run_flan.py --dataset "$ds" --method all --output "$OUT"
-done
-python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv"
-cat "$OUT/comparison.csv"
+SHUTDOWN_ON_SUCCESS=0
+(
+  set -e
+  source /root/venvs/fedlora/bin/activate
+  export HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
+  export XDG_CACHE_HOME=/root/autodl-tmp/cache
+  export HF_HOME="$XDG_CACHE_HOME/huggingface"
+
+  mkdir -p /root/autodl-tmp/results
+  OUT=$(mktemp -d /root/autodl-tmp/results/formal-XXXXXXXX)
+  echo "本次结果目录：$OUT"
+  exec >> "$OUT/train.log" 2>&1
+
+  for ds in dataset1 dataset2; do
+    python run_flan.py --dataset "$ds" --method all --output "$OUT"
+  done
+  python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv.tmp"
+  mv "$OUT/comparison.csv.tmp" "$OUT/comparison.csv"
+  echo "两组实验完成，比较表已写入 $OUT/comparison.csv"
+  if [ "$SHUTDOWN_ON_SUCCESS" = 1 ]; then
+    sync
+    /usr/bin/shutdown
+  fi
+)
 ```
+
+| 操作 | 在 AutoDL 上怎么做 |
+|---|---|
+| 离开训练会话 | 先按 `Ctrl+B`，松开，再按 `D`。此后关闭 VS Code 或 SSH，训练会继续。 |
+| 重新连接会话 | `tmux attach -t fedlora` |
+| 观察训练进度 | 在另一个终端执行 `tail -f /实际结果目录/train.log`，路径使用启动时打印的值。 |
+| 查看 GPU 和数据盘 | `watch -n 5 nvidia-smi` 查看显存与利用率；`df -h /root/autodl-tmp` 查看剩余空间。 |
+| 实例重启后续训 | 重新激活虚拟环境，从当前方法最近完整轮的 checkpoint 执行下方的 `--resume` 命令。 |
 
 默认 seed 42。多种子实验可在同一 OUT 下增加 seed 43、44，分别对两个数据集重跑所有方法，命令加 `--seed 43` 或 `--seed 44`。比较器按数据集配对种子，拒绝配置差异、缺失方法、重复种子及缺失最终轮；输出 P、TTP 均值及跨种子样本标准差，单种子时标准差留空。每次启动创建独立的运行目录。中断时在原目录续跑当前方法，然后对尚未运行的方法分别使用 `--method 方法名`。避免在同一 OUT 中重复启动已完成的数据集和种子。
 
