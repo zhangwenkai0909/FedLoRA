@@ -17,7 +17,7 @@ from flwr.serverapp import ServerApp
 from flwr.supercore.task_identity import TaskIdentity
 
 from ..aggregation import LayerState
-from ..baselines import centralized, fedalt, feddpa
+from ..baselines import centralized, fedalt, feddpa, local
 from ..local_grid import LocalGrid, context
 from .data import TASKS, select_splits, validate
 from .evaluation import evaluate
@@ -58,7 +58,7 @@ class Experiment:
             cfg.flex_ranks if method == "flexlora" and cfg.flex_ranks else [cfg.rank] * cfg.clients
         )
         self.layers = {
-            n: LayerState(p.shape, cfg.seed + j, torch.zeros(p.shape) if method != "fedalt" else torch.empty(0))
+            n: LayerState(p.shape, cfg.seed + j, torch.zeros(p.shape) if method not in ("fedalt", "local") else torch.empty(0))
             for j, (n, p) in enumerate(task.layers.items())
         }
         if max(self.ranks) > min(min(layer.shape) for layer in self.layers.values()):
@@ -82,6 +82,11 @@ class Experiment:
     def fit_client(self, msg, ctx):
         i = ctx.node_config["id"]
         payload = msg.content["arrays"].to_torch_state_dict()
+        update, metrics = self.train_client(i, payload)
+        reply = RecordDict({"arrays": ArrayRecord(update), "metrics": MetricRecord(metrics)})
+        return Message(reply, reply_to=msg)
+
+    def train_client(self, i, payload):
         rank = self.ranks[i]
         cfg = self.cfg
         seed = cfg.seed
@@ -124,10 +129,7 @@ class Experiment:
         val = self.task.validation(self.val[i])
         if val is not None:
             metrics["validation_loss"] = val
-        reply = RecordDict(
-            {"arrays": ArrayRecord(update), "metrics": MetricRecord(metrics)}
-        )
-        return Message(reply, reply_to=msg)
+        return update, metrics
 
     def count(self):
         return sum(p.numel() for p in self.task.model.parameters() if p.requires_grad)
@@ -205,7 +207,9 @@ class Experiment:
 
     def score(self, folder):
         def activate(i):
-            if self.method == "fedalt":
+            if self.method == "local":
+                self.task.configure(self.private[i], self.cfg.rank, self.cfg.seed)
+            elif self.method == "fedalt":
                 fedalt.activate(self, i, self.peers[i])
             elif i in self.private:
                 self.task.configure_pair(self.private[i], shared, self.cfg.seed, weight=1.0)
@@ -216,11 +220,11 @@ class Experiment:
         shared = {}
         if self.method == "feddpa":
             shared = {f"{n}.{k}": getattr(s, k) for n, s in self.layers.items() for k in ("a", "b")}
-        personal = self.method == "fedalt" or (self.method == "feddpa" and bool(self.private))
+        personal = self.method in ("fedalt", "local") or (self.method == "feddpa" and bool(self.private))
         if not personal:
             self.global_model()
         return evaluate(self.task, self.tests, folder, self.metadata(),
-                        activate=activate if personal else None)
+                        activate=activate if personal else None, own_task_only=self.method == "local")
 
     def restore(self, checkpoint):
         self.completed = checkpoint["round"]
@@ -238,7 +242,12 @@ class Experiment:
         for self.round in range(self.completed + 1, self.cfg.rounds + 1):
             if self.task.device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats()
-            logs, elapsed = centralized.train_round(self) if self.method == "centralized" else self.federate()
+            if self.method == "centralized":
+                logs, elapsed = centralized.train_round(self)
+            elif self.method == "local":
+                logs, elapsed = local.train_round(self)
+            else:
+                logs, elapsed = self.federate()
             destination = self.folder / f"round-{self.round:03d}"
             with tempfile.TemporaryDirectory(dir=self.folder) as scratch:
                 stage = Path(scratch) / "complete"
@@ -247,7 +256,7 @@ class Experiment:
                 # Numerical rank of the complete deployed update, including FLoRA history.
                 ranks = {
                     n: int(torch.linalg.matrix_rank(s.delta.to(self.task.device)).item())
-                    for n, s in self.layers.items() if self.method != "fedalt"
+                    for n, s in self.layers.items() if self.method not in ("fedalt", "local")
                 }
                 peak = torch.cuda.max_memory_allocated() if self.task.device.type == "cuda" else 0
                 dump(

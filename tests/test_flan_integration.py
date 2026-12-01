@@ -25,7 +25,7 @@ DATA = ROOT / "data/flan"
 
 @unittest.skipUnless((DATA / "dataset1/manifest.json").is_file(), "prepare Dataset 1 in data/flan")
 class IntegrationTest(unittest.TestCase):
-    def test_seven_methods_resume_and_personal_matrix(self):
+    def test_eight_methods_resume_and_personal_matrix(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             tmp = Path(tmp)
             path = tmp / "model"
@@ -78,12 +78,23 @@ class IntegrationTest(unittest.TestCase):
                 final = folder / "round-002"
                 scores = json.loads((final / "evaluation.json").read_text())
                 matrix = scores["cross_client_matrix"]
-                self.assertAlmostEqual(scores["P"], sum(row[i] for i, row in enumerate(matrix)) / 2)
-                self.assertAlmostEqual(scores["TTP"], sum(map(sum, matrix)) / 4)
-                if method in ("fedalt", "feddpa"):
-                    self.assertEqual(scores["evaluation"], "personalized")
+                if method == "local":
+                    self.assertIsNone(matrix)
+                    self.assertIsNone(scores["TTP"])
+                    self.assertEqual(scores["evaluation"], "local")
+                    records = scores["clients"]
+                    self.assertEqual([(r["model_client"], r["client_id"]) for r in records],
+                                     [(0, 0), (1, 1)])
+                    self.assertAlmostEqual(scores["P"], sum(r["rouge1"] for r in records) / 2)
+                    logs = json.loads((final / "round.json").read_text())["training"]
+                    self.assertTrue(all(r["uplink_bytes"] == r["downlink_bytes"] == 0 for r in logs))
                 else:
-                    self.assertEqual(matrix[0], matrix[1])
+                    self.assertAlmostEqual(scores["P"], sum(row[i] for i, row in enumerate(matrix)) / 2)
+                    self.assertAlmostEqual(scores["TTP"], sum(map(sum, matrix)) / 4)
+                    if method in ("fedalt", "feddpa"):
+                        self.assertEqual(scores["evaluation"], "personalized")
+                    else:
+                        self.assertEqual(matrix[0], matrix[1])
                 original = folder / "uninterrupted"
                 final.rename(original)
                 run(SimpleNamespace(**cfg), [method], folder / "round-001/checkpoint.pt", None)
@@ -93,7 +104,7 @@ class IntegrationTest(unittest.TestCase):
                     )
                 state = torch.load(final / "checkpoint.pt", weights_only=True)
                 expected = torch.load(original / "checkpoint.pt", weights_only=True)
-                if method in ("fedalt", "feddpa"):
+                if method in ("fedalt", "feddpa", "local"):
                     self.assertEqual(set(state["private"]), {0, 1})
                     torch.testing.assert_close(state["private"], expected["private"], atol=0, rtol=0)
                     torch.testing.assert_close(state["peers"], expected["peers"], atol=0, rtol=0)

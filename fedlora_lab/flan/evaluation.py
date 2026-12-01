@@ -20,11 +20,13 @@ def rouge1(prediction, reference):
 
 
 @torch.inference_mode()
-def evaluate(task, splits, folder, metadata, *, activate=None, local_scores=None):
+def evaluate(task, splits, folder, metadata, *, activate=None, local_scores=None, own_task_only=False):
     """activate(i) installs personalized model i. local_scores is an aligned local-only control."""
     folder.mkdir(parents=True, exist_ok=True)
     tok, model, cfg = task.tokenizer, task.model, task.cfg
     matrix, records = [], []
+    if own_task_only and activate is None:
+        raise ValueError("Local evaluation requires a model for each client")
     if local_scores is not None and (activate is None or len(local_scores) != len(splits)):
         raise ValueError("Local comparison needs paired independent scores and personal models")
     tok.padding_side = "left"
@@ -34,7 +36,8 @@ def evaluate(task, splits, folder, metadata, *, activate=None, local_scores=None
                 mixer = activate(owner) if activate else None
                 model.eval()
                 scores = []
-                for client, rows in enumerate(splits):
+                for client in ([owner] if own_task_only else range(len(splits))):
+                    rows = splits[client]
                     individual = []
                     for begin in range(0, len(rows), cfg.micro_batch):
                         batch = rows[begin : begin + cfg.micro_batch]
@@ -101,14 +104,21 @@ def evaluate(task, splits, folder, metadata, *, activate=None, local_scores=None
                 matrix.append(scores)
     finally:
         tok.padding_side = "right"
-    values = [row[i] for i, row in enumerate(matrix)] if activate else matrix[0]
+    if own_task_only:
+        values = [row[0] for row in matrix]
+        evaluation, cross_client_matrix, ttp = "local", None, None
+    else:
+        values = [row[i] for i, row in enumerate(matrix)] if activate else matrix[0]
+        evaluation = "personalized" if activate else "global"
+        cross_client_matrix = matrix if activate else [matrix[0] for _ in splits]
+        ttp = statistics.mean(statistics.mean(row) for row in matrix)
     result = {
         **metadata,
-        "evaluation": "personalized" if activate else "global",
+        "evaluation": evaluation,
         "clients": records,
         "P": statistics.mean(values),
-        "TTP": statistics.mean(statistics.mean(row) for row in matrix),
-        "cross_client_matrix": matrix if activate else [matrix[0] for _ in splits],
+        "TTP": ttp,
+        "cross_client_matrix": cross_client_matrix,
         "mean_rouge1": statistics.mean(values),
         "worst_rouge1": min(values),
         "std_rouge1": statistics.pstdev(values),

@@ -1,6 +1,6 @@
 # FedLoRA 单卡联邦语言实验
 
-在同一份 Llama 3.2 1B Base 和 FedDPA FLAN 上比较七种方法。每个数据集各产生一张最终轮比较表，主指标为个性化性能 P 和测试时个性化性能 TTP。目标环境为 AutoDL 单张支持 BF16 的 NVIDIA GPU，Ubuntu 22.04、Python 3.12、PyTorch 2.8.0、CUDA 12.8。正式配置见 [configs/flan.toml](configs/flan.toml)。
+在同一份 Llama 3.2 1B Base 和 FedDPA FLAN 上比较八种方法。每个数据集各产生一张最终轮比较表，主指标为个性化性能 P 和测试时个性化性能 TTP。目标环境为 AutoDL 单张支持 BF16 的 NVIDIA GPU，Ubuntu 22.04、Python 3.12、PyTorch 2.8.0、CUDA 12.8。正式配置见 [configs/flan.toml](configs/flan.toml)。
 
 ## 1. 在 AutoDL 准备环境与模型
 
@@ -34,7 +34,7 @@ python run_flan.py --check --dataset dataset2
 
 启动前检查权重及 tokenizer 指纹、正式数据和输出长度。两组 JSONL 与来源清单随 Git 分发。若需从作者固定版本重建，可在一个新目录执行 `python -m fedlora_lab.flan.data prepare --dataset dataset1 --root /path/to/new-data`，随后用 `--data-root` 指定该目录。模型权重约 2.47 GB，准备好的两组数据合计约 3.2 MiB。[模型文件](https://huggingface.co/meta-llama/Llama-3.2-1B/tree/4e20de362430cd3b72f300e6b0f18e50e7166e08) · [原始数据](https://github.com/Lydia-yang/FedDPA/tree/cf638c11ecf931b2a3be841d3062912b855f3a8d/data)
 
-## 2. 启动七条基线并导出比较表
+## 2. 启动八条基线并导出比较表
 
 先用实际 1B 模型跑 smoke。两个客户端、两轮、每端 8 条训练与 4 条测试样本，第二轮覆盖 FedDPA 私有训练和 FedALT 的其他端聚合。
 
@@ -44,7 +44,7 @@ python run_flan.py --smoke --method all --output /root/autodl-tmp/results/smoke
 
 ### AutoDL 后台训练、监控与自动关机
 
-通过 VS Code 或 SSH 登录 AutoDL 后，在仓库根目录执行 `tmux new -s fedlora`。如果未安装 tmux，先执行 `apt-get update && apt-get install -y tmux`。随后在新会话的 Bash 终端运行下面的整段命令。两个数据集和七条基线共用一张 GPU 顺序执行；每次启动都会在数据盘创建独立结果目录。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/)
+通过 VS Code 或 SSH 登录 AutoDL 后，在仓库根目录执行 `tmux new -s fedlora`。如果未安装 tmux，先执行 `apt-get update && apt-get install -y tmux`。随后在新会话的 Bash 终端运行下面的整段命令。两个数据集和八条基线共用一张 GPU 顺序执行；每次启动都会在数据盘创建独立结果目录。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/)
 
 需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。默认值 `0` 适合调试或实例上还有其他作业的情况。两组训练和比较表写入都成功后，才会执行 AutoDL 的关机命令。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
 
@@ -117,13 +117,14 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 | 集中式预算 | compute_matched，合并训练池并保留优化器；20 个评估点。每条基线每组均为 24,000 次优化更新、480,000 次训练样本访问 |
 | 生成 | 确定性 4-beam，开启 KV cache；每组上限为 max(128, 该组训练答案最大 token 数含 EOS)，对同组所有方法固定 |
 
-训练样本数能被有效 batch 整除，每端每轮 150 步。FedDPA 的两个阶段共享这 150 步。七种方法的训练步数和数据曝光量一致，参数量、推理开销和通信量由各方法决定。可选的 `paper_aligned`（集中式 50 epoch）、异构 FlexLoRA 秩、量化和其他覆盖项应在独立输出目录中运行。
+训练样本数能被有效 batch 整除，每端每轮 150 步。FedDPA 的两个阶段共享这 150 步。八种方法的训练步数和数据曝光量一致，参数量、推理开销和通信量由各方法决定。可选的 `paper_aligned`（集中式 50 epoch）、异构 FlexLoRA 秩、量化和其他覆盖项应在独立输出目录中运行。
 
 ## 4. 基线装配
 
 | 方法名 | 本地训练、通信与部署模型 |
 |---|---|
 | centralized | 汇总全部训练数据，训练一个 LoRA，跨评估点保留 AdamW 状态。 |
+| local | Local-LoRA。八个客户端各自维护适配器，只用本端的训练分区；初始权重、每轮 AdamW 重置、样本顺序和步数与 FedIT 对齐。跨轮沿用本端权重，无聚合与通信。每端只在自己的测试集上打分，八端等权得到 P。 |
 | fedit | 客户端训练 A/B，服务器按训练样本数分别平均两个因子。 |
 | ffalora | A 由共同种子固定，仅训练和传输 B。 |
 | flexlora | 聚合加权 BA，向各端下发适配其秩的 SVD 因子；评估使用完整加权更新。主比较使用同构 rank 8。 |
@@ -138,8 +139,10 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 每轮的 `evaluation.json` 含 `cross_client_matrix`、`P`、`TTP`。矩阵第 i 行第 j 列是部署给客户端 i 的模型在任务 j 上的平均 ROUGE-1 F1。先按样本算多重集 unigram F1，再在任务内求平均。分数 0–1，文本转小写，提取 ASCII 字母和数字词，无词干化。
 
 - **P** 为 8 个对角元素的等权平均。**TTP** 为全部 64 个元素的等权平均，包含本地任务。结果文件还保存最差客户端和对角线总体标准差。
-- 前五种共享模型只需生成一次 1,600 条预测，同一行扩展为 8 行，P 与 TTP 相等。个性化模型逐端对所有任务推理，每完整轮生成 12,800 条预测。FedDPA 的共享预热轮复用共享模型评估。
+- 五种共享模型只需生成一次 1,600 条预测，同一行扩展为 8 行，P 与 TTP 相等。FedDPA、FedALT 的个性化模型逐端对所有任务推理，每完整轮生成 12,800 条预测。FedDPA 的共享预热轮复用共享模型评估。
 - `config.json` 记录配置、模型与数据哈希、代码与运行环境；`budget.json` 记录步数、样本数与秩；`round.json` 记录训练损失、token、步数、参数量、通信字节、耗时与 GPU 峰值；`predictions.jsonl` 记录模型端、任务端、预测、参考答案及分数。
+- **P 的本地对照**为 `local`（每轮 8 × 200 条预测），**TTP 的集中式对照**为 `centralized`。联邦方法可以超过任一对照。Local-LoRA 仅测本地任务，TTP 与交叉矩阵为 null，CSV 中未测项留空。单独运行示例为 `python run_flan.py --dataset dataset1 --method local`。
+- 汇总表的 `P_minus_local` 与 `TTP_minus_centralized` 给出同一数据集、相同种子上的配对差值均值，单位与 ROUGE-1 F1 相同。正值代表超过对应对照。
 - `comparison.csv` 是最终横向比较入口。两个数据集分别解释，同一数据集同时查看 P 和 TTP。论文原表使用的骨干、训练预算和 ROUGE 汇总口径可能不同。
 
-离线回归命令为 `python -m unittest discover -s tests -v`。测试临时创建随机小型 Llama，覆盖七种方法的训练、聚合、生成、断点恢复和独立重评。真实 1B 的显存、吞吐和分数以 AutoDL 实测为准。
+离线回归命令为 `python -m unittest discover -s tests -v`。测试临时创建随机小型 Llama，覆盖八种方法的训练、聚合、生成、断点恢复和独立重评。真实 1B 的显存、吞吐和分数以 AutoDL 实测为准。

@@ -37,10 +37,19 @@ class PersonalizedTest(unittest.TestCase):
                 cfg = {"seed": 42, "algorithm": method, "dataset": "dataset1", "rounds": 20,
                        "smoke": False, "lr": 0.0003}
                 (run / "config.json").write_text(json.dumps(cfg))
-                (final / "evaluation.json").write_text(json.dumps(dict(cfg, round=20, P=.3, TTP=.2)))
+                (final / "evaluation.json").write_text(json.dumps(dict(cfg, round=20, P=.1 if method == "local" else .3, TTP=None if method == "local" else .2)))
             rows = compare(root)
             self.assertEqual(len(rows), len(METHODS))
-            self.assertTrue(all(row["TTP"] == .2 and row["P_sd"] is None for row in rows))
+            for row in rows:
+                self.assertIsNone(row["P_sd"])
+                if row["method"] == "local":
+                    self.assertIsNone(row["TTP"])
+                    self.assertIsNone(row["TTP_minus_centralized"])
+                    self.assertEqual(row["P_minus_local"], 0)
+                else:
+                    self.assertAlmostEqual(row["P_minus_local"], .2)
+                    self.assertEqual(row["TTP_minus_centralized"], 0)
+
             (run / "config.json").write_text(json.dumps(dict(cfg, lr=.02)))
             with self.assertRaisesRegex(ValueError, "inconsistent"):
                 compare(root)

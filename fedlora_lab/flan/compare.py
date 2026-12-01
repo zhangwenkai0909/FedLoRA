@@ -37,15 +37,29 @@ def compare(root):
     rows = []
     for dataset in sorted(protocols):
         seeds = sorted(groups[dataset, METHODS[0]])
-        for method in METHODS:
+        hashes = protocols[dataset].get("code_files")
+        legacy = hashes is not None and "baselines/local.py" not in hashes
+        methods = tuple(m for m in METHODS if not (legacy and m == "local"))
+        for method in methods:
             runs = groups[dataset, method]
             if not runs or sorted(runs) != seeds:
                 raise ValueError(f"{dataset}/{method}: missing method or unpaired seeds")
+        for method in methods:
+            runs = groups[dataset, method]
             row = dict(dataset=dataset, method=method, seeds=",".join(map(str, seeds)))
             for metric in ("P", "TTP"):
+                if method == "local" and metric == "TTP":
+                    row[metric] = row[metric + "_sd"] = None
+                    continue
                 values = [runs[s][metric] for s in seeds]
                 row[metric] = statistics.mean(values)
                 row[metric + "_sd"] = statistics.stdev(values) if len(values) > 1 else None
+            local_runs = groups[dataset, "local"]
+            central_runs = groups[dataset, "centralized"]
+            row["P_minus_local"] = (statistics.mean(runs[s]["P"] - local_runs[s]["P"] for s in seeds)
+                                    if not legacy else None)
+            row["TTP_minus_centralized"] = (statistics.mean(runs[s]["TTP"] - central_runs[s]["TTP"] for s in seeds)
+                                            if method != "local" else None)
             rows.append(row)
     return rows
 
