@@ -7,12 +7,15 @@ from unittest.mock import patch
 
 from fedlora_lab.aggregation import METHODS
 from fedlora_lab.convergence import load_history, plot_convergence
+from fedlora_lab.flan.compare import compare
 
 
 class ConvergenceTest(unittest.TestCase):
-    def make_runs(self, root):
-        for dataset in ("dataset1", "dataset2"):
-            for method in METHODS:
+    def make_runs(self, root, roster=None):
+        if roster is None:
+            roster = {"dataset1": METHODS, "dataset2": METHODS}
+        for dataset, methods in roster.items():
+            for method in methods:
                 for seed in (1, 2):
                     run = root / f"{dataset}-{method}-{seed}"
                     run.mkdir()
@@ -55,6 +58,55 @@ class ConvergenceTest(unittest.TestCase):
                     fedalt = next(line for line in ax.lines if line.get_label() == "FedALT")
                     for y, expected in zip(fedalt.get_ydata(), [25, 35, 45]):
                         self.assertAlmostEqual(y, expected * factor)
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "Install the plots extra")
+    def test_selected_methods_and_local_only_plot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_runs(root, {"dataset1": ["local"]})
+            old_ttp = root / "convergence_TTP.png"
+            old_ttp.touch()
+            self.assertEqual([p.name for p in plot_convergence(root)], ["convergence_P.png"])
+            self.assertFalse(old_ttp.exists())
+            self.make_runs(root, {"dataset2": ["fedalt", "fedlora_qr"]})
+            rows = compare(root)
+            self.assertEqual([(r["dataset"], r["method"]) for r in rows],
+                             [("dataset1", "local"), ("dataset2", "fedalt"), ("dataset2", "fedlora_qr")])
+            self.assertIsNone(rows[0]["TTP"])
+            self.assertIsNone(rows[1]["P_minus_local"])
+            self.assertIsNone(rows[2]["TTP_minus_centralized"])
+            from matplotlib.figure import Figure
+            with patch.object(Figure, "savefig", autospec=True) as save:
+                plot_convergence(root)
+                self.assertEqual([[ax.get_title() for ax in call.args[0].axes]
+                                  for call in save.call_args_list],
+                                 [["Dataset 1", "Dataset 2"], ["Dataset 2"]])
+            (root / "dataset2-fedalt-2/config.json").unlink()
+            with self.assertRaisesRegex(ValueError, "unpaired seeds"):
+                compare(root)
+
+    def test_report_uses_recorded_selection_over_other_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_runs(root, {"dataset1": ["local", "fedit"], "dataset2": ["fedalt"]})
+            plans = root / "task-plans"
+            plans.mkdir()
+            (plans / "launch.json").write_text(json.dumps(dict(
+                methods=["fedit"], datasets=["dataset1"], seed=2)))
+            row, = compare(root)
+            self.assertEqual((row["method"], row["seeds"], row["P_minus_local"]), ("fedit", "2", None))
+            self.assertEqual(set(load_history(root)), {("P", "dataset1", "fedit"), ("TTP", "dataset1", "fedit")})
+
+    def test_planned_but_unstarted_dataset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_runs(root, {"dataset1": ["fedalt"]})
+            plans = root / "task-plans"
+            plans.mkdir()
+            (plans / "launch.json").write_text(json.dumps(dict(
+                methods=["fedalt"], datasets=["dataset1", "dataset2"], seed=1)))
+            with self.assertRaisesRegex(ValueError, "missing planned dataset2/fedalt/seed-1"):
+                load_history(root)
 
     def test_invalid_or_missing_round(self):
         with tempfile.TemporaryDirectory() as tmp:

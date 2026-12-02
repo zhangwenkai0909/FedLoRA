@@ -1,8 +1,10 @@
 """Llama Base + FedDPA FLAN experiment."""
 
 import argparse
+import hashlib
 import json
 import math
+import tempfile
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -149,6 +151,15 @@ def main():
     ):
         p.error("Use --method fedlora_qr with one positive rank per client for a separate rank study")
     print(f"Datasets: {', '.join(datasets)} | Methods: {', '.join(methods)}", flush=True)
+    if not (cfg.smoke or inspect or checkpoint):
+        # Publish the effective plan before the first run, including any CLI overrides.
+        directory = Path(cfg.output).expanduser() / "task-plans"
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".tmp", delete=False) as f:
+            json.dump(dict(datasets=datasets, methods=methods, seed=cfg.seed), f)
+        plan_path = Path(f.name)
+        digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        plan_path.replace(directory / f"{digest}.json")
     for dataset in datasets:
         run(SimpleNamespace(**{**config, "dataset": dataset}), methods, resume, evaluation, inspect)
 

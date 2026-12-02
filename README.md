@@ -1,6 +1,6 @@
 # FedLoRA 单卡联邦语言实验
 
-在同一份 Llama 3.2 1B Base 和 FedDPA FLAN 上比较九种方法。每个数据集各产生一张最终轮比较表，主指标为个性化性能 P 和测试时个性化性能 TTP。目标环境为 AutoDL 单张支持 BF16 的 NVIDIA GPU，Ubuntu 22.04、Python 3.12、PyTorch 2.8.0、CUDA 12.8。正式配置见 [configs/flan.toml](configs/flan.toml)。
+在同一份 Llama 3.2 1B Base 和 FedDPA FLAN 上比较九种方法。比较表按所选数据集和方法逐行列出最终轮结果，主指标为个性化性能 P 和测试时个性化性能 TTP。目标环境为 AutoDL 单张支持 BF16 的 NVIDIA GPU，Ubuntu 22.04、Python 3.12、PyTorch 2.8.0、CUDA 12.8。正式配置见 [configs/flan.toml](configs/flan.toml)。
 
 ## 1. 在 AutoDL 准备环境与模型
 
@@ -65,11 +65,10 @@ python run_flan.py --smoke --dataset dataset1 --method all --output /root/autodl
 
 通过 VS Code 或 SSH 登录 AutoDL 后，在仓库根目录执行 `tmux new -s fedlora`。如果未安装 tmux，先执行 `apt-get update && apt-get install -y tmux`。随后在新会话的 Bash 终端运行下面的整段命令。本次选中的组合共用一张 GPU 顺序执行；每次启动都会在数据盘创建独立结果目录。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/)
 
-需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。保持 `0` 时实例会继续运行。若每组选定的数据集都运行九条基线，可将 `EXPORT_FULL_COMPARISON` 设为 `1`，在关机前导出完整比较表和收敛图。部分基线的逐轮指标直接查看各运行目录的 `round-*/evaluation.json`。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
+需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。保持 `0` 时实例会继续运行。下方脚本会先为选中的数据集和基线导出比较表与适用的收敛图，再执行可选关机。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
 
 ```bash
 SHUTDOWN_ON_SUCCESS=0
-EXPORT_FULL_COMPARISON=0
 (
   set -e
   source /root/venvs/fedlora/bin/activate
@@ -83,11 +82,9 @@ EXPORT_FULL_COMPARISON=0
   exec >> "$OUT/train.log" 2>&1
 
   python run_flan.py --output "$OUT"
-  if [ "$EXPORT_FULL_COMPARISON" = 1 ]; then
-    python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv.tmp"
-    mv "$OUT/comparison.csv.tmp" "$OUT/comparison.csv"
-    python -m fedlora_lab.convergence "$OUT"
-  fi
+  python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv.tmp"
+  mv "$OUT/comparison.csv.tmp" "$OUT/comparison.csv"
+  python -m fedlora_lab.convergence "$OUT"
   if [ "$SHUTDOWN_ON_SUCCESS" = 1 ]; then
     sync
     /usr/bin/shutdown
@@ -103,7 +100,7 @@ EXPORT_FULL_COMPARISON=0
 | 查看 GPU 和数据盘 | `watch -n 5 nvidia-smi` 查看显存与利用率；`df -h /root/autodl-tmp` 查看剩余空间。 |
 | 实例重启后续训 | 重新激活虚拟环境，从当前方法最近完整轮的 checkpoint 执行下方的 `--resume` 命令。 |
 
-默认 seed 42。多种子实验可在同一 OUT 下增加 seed 43、44，分别对两个数据集重跑所有方法，命令加 `--seed 43` 或 `--seed 44`。比较器按数据集配对种子，拒绝配置差异、缺失方法、重复种子及缺失最终轮；输出 P、TTP 均值及跨种子样本标准差，单种子时标准差留空。每次启动创建独立的运行目录。中断时在原目录续跑当前方法，然后对尚未运行的方法分别使用 `--method 方法名`。避免在同一 OUT 中重复启动已完成的数据集和种子。
+默认 seed 42。多种子实验可在同一 OUT 下增加 seed 43、44，对同一数据集重跑相同的选定方法，命令加 `--seed 43` 或 `--seed 44`。比较器按数据集配对种子，拒绝协议差异、缺失已选方法、重复种子及缺失最终轮；输出 P、TTP 均值及跨种子样本标准差，单种子时标准差留空。每次启动创建独立的运行目录。中断时在原目录续跑当前方法，然后对尚未运行的方法分别使用 `--method 方法名`。避免在同一 OUT 中重复启动已完成的数据集和种子。
 
 ```bash
 python run_flan.py --resume /path/to/run/round-012/checkpoint.pt
@@ -173,7 +170,7 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 - 五种共享模型只需生成一次 1,600 条预测，同一行扩展为 8 行，P 与 TTP 相等。FedDPA、FedALT、FedLoRA v2.1 的个性化模型逐端对所有任务推理，每完整轮生成 12,800 条预测。FedDPA 的共享预热轮复用共享模型评估。
 - `config.json` 记录配置、模型与数据哈希、代码与运行环境；`budget.json` 记录步数、样本数与秩；`round.json` 记录训练损失、token、步数、参数量、通信字节、耗时与 GPU 峰值；`predictions.jsonl` 记录模型端、任务端、预测、参考答案及分数。
 - **P 的本地对照**为 `local`（每轮 8 × 200 条预测），**TTP 的集中式对照**为 `centralized`。联邦方法可以超过任一对照。Local-LoRA 仅测本地任务，TTP 与交叉矩阵为 null，CSV 中未测项留空。单独运行示例为 `python run_flan.py --dataset dataset1 --method local`。
-- 汇总表的 `P_minus_local` 与 `TTP_minus_centralized` 给出同一数据集、相同种子上的配对差值均值，单位与 ROUGE-1 F1 相同。正值代表超过对应对照。
+- 汇总表的 `P_minus_local` 与 `TTP_minus_centralized` 给出同一数据集、相同种子上的配对差值均值，单位与 ROUGE-1 F1 相同。正值代表超过对应对照。任务未选 `local` 或 `centralized` 时，对应的差值列留空，其余实测分数照常汇总。
 - `comparison.csv` 是最终横向比较入口。两个数据集分别解释，同一数据集同时查看 P 和 TTP。论文原表使用的骨干、训练预算和 ROUGE 汇总口径可能不同。
 
 离线回归命令为 `python -m unittest discover -s tests -v`。测试临时创建随机小型 Llama，覆盖九种方法的训练、聚合、生成、断点恢复和独立重评。真实 1B 的显存、吞吐和分数以 AutoDL 实测为准。
@@ -182,14 +179,18 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 
 沿用 FedDPA 第 6.1 节图 3 的两个评估视角。每种方法在同一次训练中逐轮保存测试结果。绘图从第 1 轮开始，横轴为联邦方法已完成的通信轮数；集中式 LoRA 和 Local-LoRA 画在对应训练进度的评估点，实际通信量均为零。纵轴为本实验的 ROUGE-1 F1，绘图时乘以 100。图上的 70 对应 JSON 中的 0.70。[FedDPA 论文图 3](https://arxiv.org/pdf/2403.19211#page=9)
 
-- `convergence_P.png` 展示各方法在客户端自身任务上的宏平均，当前协议每个数据集有九条曲线。
-- `convergence_TTP.png` 展示各方法在全部客户端任务上的宏平均，含自己的任务。Local-LoRA 按协议只测 P，因此 TTP 图每个数据集有八条曲线。
+- `convergence_P.png` 展示各方法在客户端自身任务上的宏平均，每个数据集只画该任务选择的方法。
+- `convergence_TTP.png` 展示各方法在全部客户端任务上的宏平均，含自己的任务。Local-LoRA 按协议只测 P，只选 Local-LoRA 的数据集仅出现在 P 图；若所有数据集都只选了它，则只输出 P 图。
 
-每张图按数据集分面；每个点是该轮已记录的实测分数。多个配对种子取均值，阴影为跨种子 ±1 个样本标准差。单种子只画折线。第 2 节的正式运行命令会自动输出这两张图。已有完整结果时，可在项目根目录单独运行：
+每张图按数据集分面；每个点是该轮已记录的实测分数。多个配对种子取均值，阴影为跨种子 ±1 个样本标准差。单种子只画折线。第 2 节的后台脚本会自动导出结果。已有选定任务的训练结果时，可在项目根目录单独运行：
 
 ```bash
 python -m pip install -e '.[plots]'
-python -m fedlora_lab.convergence /实际结果目录
+OUT=/实际结果目录
+python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv"
+python -m fedlora_lab.convergence "$OUT"
 ```
 
-只需保留各运行的 `config.json` 和每轮的 `round-XXX/evaluation.json`。工具会检查实验协议、轮号、种子和基线是否齐全，缺轮时报错。绘图可在 CPU 上完成。
+每次正式训练启动时都会把最终生效的数据集、方法和种子保存到结果目录的 `task-plans/`，包括命令行覆盖。请连同各运行的 `config.json` 和每轮的 `round-XXX/evaluation.json` 一起保留。之后编辑 `pyproject.toml` 不会改变历史报告。
+
+一个结果目录对应一份报告；分批补跑或增加种子时，该目录内记录的任务合并汇总，每个数据集内的方法须有相同的种子集合。旧版结果没有任务记录时，按目录中已有的正式运行汇总。比较表校验最终轮和任务完整性，收敛图还会逐轮检查；某个已计划的组合缺失时会指出缺项。绘图可在 CPU 上完成。

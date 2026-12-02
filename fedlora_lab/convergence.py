@@ -6,7 +6,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from .flan.compare import compare
+from .flan.compare import compare, selected_runs
 
 # Fixed styles keep each method recognizable across metrics and datasets.
 STYLES = {
@@ -26,10 +26,7 @@ def load_history(root):
     # Use the same protocol, paired seeds and baseline roster as comparison.csv.
     compare(root)
     history = defaultdict(lambda: defaultdict(list))
-    for config_path in sorted(root.glob("*/config.json")):
-        cfg = json.loads(config_path.read_text())
-        if cfg["smoke"]:
-            continue
+    for config_path, cfg in selected_runs(root):
         dataset, method, seed = cfg["dataset"], cfg["algorithm"], cfg["seed"]
         for number in range(1, cfg["rounds"] + 1):
             path = config_path.parent / f"round-{number:03d}" / "evaluation.json"
@@ -56,9 +53,13 @@ def plot_convergence(root):
     from matplotlib.ticker import MaxNLocator
 
     history = load_history(root)
-    datasets = sorted({dataset for _, dataset, _ in history})
     outputs = []
     for metric, title in (("P", "Personalization"), ("TTP", "Test-time personalization")):
+        path = root / f"convergence_{metric}.png"
+        datasets = sorted({dataset for key, dataset, _ in history if key == metric})
+        if not datasets:
+            path.unlink(missing_ok=True)
+            continue
         fig = Figure(figsize=(5.4 * len(datasets) + 1.2, 4.8), layout="constrained")
         FigureCanvasAgg(fig)
         axes = fig.subplots(1, len(datasets), sharey=True, squeeze=False)[0]
@@ -88,7 +89,6 @@ def plot_convergence(root):
         fig.suptitle(f"{title} ({metric})")
         fig.legend(handles.values(), handles.keys(), loc="outside lower center", ncols=4,
                    frameon=False, fontsize=9)
-        path = root / f"convergence_{metric}.png"
         fig.savefig(path, dpi=240)
         outputs.append(path)
     return outputs

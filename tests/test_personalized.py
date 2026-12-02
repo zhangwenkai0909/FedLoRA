@@ -27,9 +27,12 @@ class PersonalizedTest(unittest.TestCase):
         out.sum().backward()
         self.assertGreater(layer.router.grad.norm().item(), 0)
 
-    def test_comparison_requires_all_methods_and_matching_protocols(self):
+    def test_comparison_requires_planned_methods_and_matching_protocols(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            plans = root / "task-plans"
+            plans.mkdir()
+            (plans / "launch.json").write_text(json.dumps(dict(methods=METHODS, datasets=["dataset1"], seed=42)))
             for method in METHODS:
                 run = root / method
                 final = run / "round-020"

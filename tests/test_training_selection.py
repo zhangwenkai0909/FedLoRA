@@ -24,13 +24,16 @@ class TrainingSelectionTest(unittest.TestCase):
         )
 
     def calls(self, *args):
-        with patch("sys.argv", ["run_flan.py", *args]), patch.object(run_flan, "run") as run:
+        with patch("sys.argv", ["run_flan.py", "--output", str(self.project.parent), *args]), patch.object(run_flan, "run") as run:
             run_flan.main()
             return [(cfg.dataset, methods) for (cfg, methods, *_), _ in run.call_args_list]
 
     def test_project_plan_and_independent_overrides(self):
         subset = ["fedit", "fedlora_qr"]
         self.assertEqual(self.calls(), [("dataset2", subset), ("dataset1", subset)])
+        plan, = (self.project.parent / "task-plans").glob("*.json")
+        self.assertEqual(json.loads(plan.read_text()), dict(datasets=["dataset2", "dataset1"],
+                                                            methods=subset, seed=42))
         self.assertEqual(self.calls("--dataset", "dataset1"), [("dataset1", subset)])
         self.assertEqual(self.calls("--method", "all", "--config", str(run_flan.DEFAULT)),
                          [("dataset1", list(run_flan.METHODS))])

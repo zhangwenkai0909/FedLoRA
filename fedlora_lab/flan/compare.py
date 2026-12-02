@@ -1,4 +1,4 @@
-"""Compare final checkpoints of all baselines under the same protocol and seeds."""
+"""Compare final checkpoints of the selected baselines under the same protocol and seeds."""
 
 import argparse
 import csv
@@ -11,14 +11,34 @@ from pathlib import Path
 from ..aggregation import METHODS
 
 
-def compare(root):
-    groups = defaultdict(dict)
-    protocols = {}
+def selected_runs(root):
+    expected = set()
+    for path in sorted((root / "task-plans").glob("*.json")):
+        plan = json.loads(path.read_text())
+        expected.update((dataset, method, plan["seed"])
+                        for dataset in plan["datasets"] for method in plan["methods"])
+    missing = expected.copy()
     for path in sorted(root.glob("*/config.json")):
         cfg = json.loads(path.read_text())
         if cfg["smoke"]:
             continue
+        key = (cfg["dataset"], cfg["algorithm"], cfg["seed"])
+        if expected and key not in expected:
+            continue
+        missing.discard(key)
+        yield path, cfg
+    if missing:
+        details = ", ".join(f"{d}/{m}/seed-{s}" for d, m, s in sorted(missing))
+        raise ValueError(f"{root}: missing planned {details}")
+
+
+def compare(root):
+    groups = defaultdict(dict)
+    protocols = {}
+    for path, cfg in selected_runs(root):
         dataset, method, seed = cfg["dataset"], cfg["algorithm"], cfg["seed"]
+        if method not in METHODS:
+            raise ValueError(f"{path}: unknown method {method}")
         protocol = {k: v for k, v in cfg.items()
                     if k not in {"algorithm", "seed", "model_path", "data_root", "output"}}
         if protocols.setdefault(dataset, protocol) != protocol:
@@ -36,15 +56,13 @@ def compare(root):
         raise ValueError(f"No formal runs in {root}")
     rows = []
     for dataset in sorted(protocols):
-        seeds = sorted(groups[dataset, METHODS[0]])
-        hashes = protocols[dataset].get("code_files")
-        legacy = hashes is not None and "baselines/local.py" not in hashes
-        methods = tuple(m for m in METHODS if m not in ("local", "fedlora_qr")
-                        or hashes is None or f"baselines/{m}.py" in hashes)
+        methods = [m for m in METHODS if (dataset, m) in groups]
+        seeds = sorted(groups[dataset, methods[0]])
         for method in methods:
-            runs = groups[dataset, method]
-            if not runs or sorted(runs) != seeds:
-                raise ValueError(f"{dataset}/{method}: missing method or unpaired seeds")
+            if sorted(groups[dataset, method]) != seeds:
+                raise ValueError(f"{dataset}/{method}: unpaired seeds")
+        local_runs = groups.get((dataset, "local"))
+        central_runs = groups.get((dataset, "centralized"))
         for method in methods:
             runs = groups[dataset, method]
             row = dict(dataset=dataset, method=method, seeds=",".join(map(str, seeds)))
@@ -55,12 +73,10 @@ def compare(root):
                 values = [runs[s][metric] for s in seeds]
                 row[metric] = statistics.mean(values)
                 row[metric + "_sd"] = statistics.stdev(values) if len(values) > 1 else None
-            local_runs = groups[dataset, "local"]
-            central_runs = groups[dataset, "centralized"]
             row["P_minus_local"] = (statistics.mean(runs[s]["P"] - local_runs[s]["P"] for s in seeds)
-                                    if not legacy else None)
+                                    if local_runs else None)
             row["TTP_minus_centralized"] = (statistics.mean(runs[s]["TTP"] - central_runs[s]["TTP"] for s in seeds)
-                                            if method != "local" else None)
+                                            if central_runs and method != "local" else None)
             rows.append(row)
     return rows
 
