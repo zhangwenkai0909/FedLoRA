@@ -36,12 +36,14 @@ def main():
         "keep-checkpoints",
     ):
         p.add_argument("--" + key, type=int)
-    for key in ("alpha", "lr", "weight-decay", "clip-norm", "dropout", "validation-ratio"):
+    for key in ("alpha", "lr", "weight-decay", "clip-norm", "dropout", "validation-ratio",
+                "qr-eta", "qr-epsilon"):
         p.add_argument("--" + key, type=float)
     p.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"])
     p.add_argument("--quantization", choices=["none", "4bit", "8bit"])
     p.add_argument("--budget", choices=["paper_aligned", "compute_matched"])
     p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction)
+    p.add_argument("--qr-ranks", type=int, nargs="+")
     p.add_argument("--flex-ranks", type=int, nargs="+")
     g = p.add_mutually_exclusive_group()
     g.add_argument(
@@ -84,6 +86,8 @@ def main():
     if (cfg.keep_checkpoints < 0 or not 0 < cfg.dpa_max_weight <= 1
             or not 0 < cfg.dpa_local_weight < 1 or cfg.dpa_references < 1):
         p.error("Invalid checkpoint retention or FedDPA settings")
+    if not 0 <= cfg.qr_eta <= 1 or not 0 < cfg.qr_epsilon < float("inf"):
+        p.error("QR requires eta in [0, 1] and a finite positive epsilon")
     if cfg.optimizer != "adamw" or cfg.scheduler != "constant":
         p.error("Only AdamW with constant learning rate is implemented")
     if cfg.clients != (2 if cfg.smoke else 8):
@@ -119,6 +123,10 @@ def main():
         p.error(
             "Use --method flexlora with one positive rank per client for a separate heterogeneous run"
         )
+    if cfg.qr_ranks and (
+        len(cfg.qr_ranks) != cfg.clients or min(cfg.qr_ranks) < 1 or method != "fedlora_qr"
+    ):
+        p.error("Use --method fedlora_qr with one positive rank per client for a separate rank study")
     run(cfg, METHODS if method == "all" else (method,), resume, evaluation, inspect)
 
 

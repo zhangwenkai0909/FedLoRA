@@ -17,7 +17,7 @@ from flwr.serverapp import ServerApp
 from flwr.supercore.task_identity import TaskIdentity
 
 from ..aggregation import LayerState
-from ..baselines import centralized, fedalt, feddpa, local
+from ..baselines import centralized, fedalt, feddpa, fedlora_qr, local
 from ..local_grid import LocalGrid, context
 from .data import TASKS, select_splits, validate
 from .evaluation import evaluate
@@ -52,13 +52,18 @@ class Experiment:
         ]
         self.train_rows = [c["train"] for c in data]
         self.private = {}
+        self.qr_bases, self.qr_fingerprints = {}, {}
+        if method == "fedlora_qr":
+            self.qr_bases, self.qr_fingerprints = fedlora_qr.build_bases(task)
         self.peers = [{} for _ in data]
         self.tests = [c["test"] for c in data]
-        self.ranks = (
-            cfg.flex_ranks if method == "flexlora" and cfg.flex_ranks else [cfg.rank] * cfg.clients
-        )
+        self.ranks = [cfg.rank] * cfg.clients
+        if method == "flexlora" and cfg.flex_ranks:
+            self.ranks = cfg.flex_ranks
+        elif method == "fedlora_qr" and cfg.qr_ranks:
+            self.ranks = cfg.qr_ranks
         self.layers = {
-            n: LayerState(p.shape, cfg.seed + j, torch.zeros(p.shape) if method not in ("fedalt", "local") else torch.empty(0))
+            n: LayerState(p.shape, cfg.seed + j, torch.zeros(p.shape) if method not in ("fedalt", "local", "fedlora_qr") else torch.empty(0))
             for j, (n, p) in enumerate(task.layers.items())
         }
         if max(self.ranks) > min(min(layer.shape) for layer in self.layers.values()):
@@ -76,8 +81,13 @@ class Experiment:
         self.merged_version = 0
         self.client = ClientApp()
         self.client.train()(self.fit_client)
+        if method == "fedlora_qr":
+            self.client.train("install")(self.install_qr)
         self.grid = LocalGrid({}, self.client, cfg.clients)
         self.up = self.down = 0
+
+    def install_qr(self, msg, ctx):
+        return fedlora_qr.install(self, msg, ctx)
 
     def fit_client(self, msg, ctx):
         i = ctx.node_config["id"]
@@ -115,6 +125,10 @@ class Experiment:
             update, loss, tokens = feddpa.train(self, i, payload, steps, train_seed)
         elif self.method == "fedalt":
             update, loss, tokens = fedalt.train(self, i, payload, steps, train_seed)
+        elif self.method == "fedlora_qr":
+            fedlora_qr.configure(self, i)
+            loss, tokens = self.task.train(self.train[i], steps, train_seed)
+            update = self.task.factors(qr=True)
         else:
             self.task.configure(payload, rank, seed, fixed, base)
             loss, tokens = self.task.train(self.train[i], steps, train_seed)
@@ -159,7 +173,7 @@ class Experiment:
         weights = [len(r) / sum(map(len, self.train)) for r in self.train]
         aggregate_method = "fedit" if self.method == "feddpa" else self.method
         for i, rank in enumerate(self.ranks):
-            payload = self.peers[i] if self.method == "fedalt" else {
+            payload = self.peers[i] if self.method in ("fedalt", "fedlora_qr") else {
                 f"{n}.{k}": v.contiguous()
                 for n, s in self.layers.items()
                 for k, v in s.dispatch(aggregate_method, rank).items()
@@ -193,6 +207,9 @@ class Experiment:
                 }
             )
         start = time.perf_counter()
+        if self.method == "fedlora_qr":
+            fedlora_qr.aggregate_and_deliver(self, updates, weights, logs)
+            return logs, time.perf_counter() - start
         if self.method == "fedalt":
             self.peers = fedalt.other_clients(updates)
             return logs, time.perf_counter() - start
@@ -207,7 +224,9 @@ class Experiment:
 
     def score(self, folder):
         def activate(i):
-            if self.method == "local":
+            if self.method == "fedlora_qr":
+                fedlora_qr.configure(self, i, inference=True)
+            elif self.method == "local":
                 self.task.configure(self.private[i], self.cfg.rank, self.cfg.seed)
             elif self.method == "fedalt":
                 fedalt.activate(self, i, self.peers[i])
@@ -220,13 +239,15 @@ class Experiment:
         shared = {}
         if self.method == "feddpa":
             shared = {f"{n}.{k}": getattr(s, k) for n, s in self.layers.items() for k in ("a", "b")}
-        personal = self.method in ("fedalt", "local") or (self.method == "feddpa" and bool(self.private))
+        personal = self.method in ("fedalt", "local", "fedlora_qr") or (self.method == "feddpa" and bool(self.private))
         if not personal:
             self.global_model()
         return evaluate(self.task, self.tests, folder, self.metadata(),
                         activate=activate if personal else None, own_task_only=self.method == "local")
 
     def restore(self, checkpoint):
+        if self.qr_bases and checkpoint.get("qr_fingerprints") != self.qr_fingerprints:
+            raise ValueError("Cannot restore P in a different public QR basis")
         self.completed = checkpoint["round"]
         self.round = self.completed
         for n, s in self.layers.items():
@@ -256,7 +277,7 @@ class Experiment:
                 # Numerical rank of the complete deployed update, including FLoRA history.
                 ranks = {
                     n: int(torch.linalg.matrix_rank(s.delta.to(self.task.device)).item())
-                    for n, s in self.layers.items() if self.method not in ("fedalt", "local")
+                    for n, s in self.layers.items() if self.method not in ("fedalt", "local", "fedlora_qr")
                 }
                 peak = torch.cuda.max_memory_allocated() if self.task.device.type == "cuda" else 0
                 dump(
@@ -273,7 +294,7 @@ class Experiment:
                 )
                 torch.save(
                     dict(
-                        private=self.private, peers=self.peers,
+                        private=self.private, peers=self.peers, qr_fingerprints=self.qr_fingerprints,
                         round=self.round,
                         signature=self.signature,
                         layers={n: (s.a, s.b, s.delta) for n, s in self.layers.items()},
@@ -317,7 +338,7 @@ def run(cfg, methods, resume, evaluation, inspect=False):
             if hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() != expected:
                 raise ValueError(f"Unexpected official model file: {file}")
     task = Task(cfg)
-    if max(cfg.flex_ranks or [cfg.rank]) > min(min(p.shape) for p in task.layers.values()):
+    if max(cfg.flex_ranks or cfg.qr_ranks or [cfg.rank]) > min(min(p.shape) for p in task.layers.values()):
         raise ValueError("LoRA rank exceeds projection dimensions")
     root = Path(cfg.data_root) / cfg.dataset
     if not (root / "manifest.json").exists():
@@ -424,6 +445,7 @@ def run(cfg, methods, resume, evaluation, inspect=False):
                     central_total_steps=experiment.central_steps,
                     effective_batch_size=experiment.batch,
                     client_ranks=experiment.ranks,
+                    public_basis_bytes=sum(q.numel() * q.element_size() for q in experiment.qr_bases.values()),
                     train_examples=list(map(len, experiment.train)),
                     validation_examples=list(map(len, experiment.val)),
                     test_examples=list(map(len, experiment.tests)),

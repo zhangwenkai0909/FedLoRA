@@ -46,7 +46,7 @@ class ConvergenceTest(unittest.TestCase):
             self.assertEqual([p.name for p in files], ["convergence_P.png", "convergence_TTP.png"])
             for p in files:
                 self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
-            for fig, count, factor in zip(figures, [8, 7], [1, .5]):
+            for fig, count, factor in zip(figures, [9, 8], [1, .5]):
                 self.assertEqual(len(fig.axes), 2)
                 for ax in fig.axes:
                     self.assertEqual(len(ax.lines), count)

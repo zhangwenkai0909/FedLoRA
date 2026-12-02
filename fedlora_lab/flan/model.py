@@ -46,7 +46,8 @@ class Projection(nn.Module):
         self.base = base
         self.shape = (base.out_features, base.in_features)
         self.offset = None
-        self.a = self.b = None
+        self.a = self.b = self.p = None
+        self.qr_basis = None
         self.peer_a = self.peer_b = self.router = None
         self.local_weight = 1.0
 
@@ -56,7 +57,8 @@ class Projection(nn.Module):
             y = y + F.linear(x, self.offset.to(x.dtype))
         if self.a is not None:
             h = F.dropout(x, self.dropout, training=self.training)
-            local = F.linear(F.linear(h, self.a.to(x.dtype)), self.b.to(x.dtype))
+            output_factor = self.b if self.p is None else self.qr_basis @ self.p
+            local = F.linear(F.linear(h, self.a.to(x.dtype)), output_factor.to(x.dtype))
             if self.peer_a is not None:
                 peer = F.linear(F.linear(h, self.peer_a), self.peer_b)
                 if self.router is None and self.training:
@@ -135,9 +137,10 @@ class Task:
         if len(self.layers) != 2 * config.num_hidden_layers:
             raise ValueError("Expected query and value projections in each decoder layer")
 
-    def configure(self, factors, rank, seed, fixed_a=False, offset=None):
+    def configure(self, factors, rank, seed, fixed_a=False, offset=None, *, qr_bases=None, inference=False):
         for n, (name, layer) in enumerate(self.layers.items()):
-            layer.a = layer.b = layer.router = None
+            layer.a = layer.b = layer.p = layer.router = None
+            layer.qr_basis = None
             layer.peer_a = layer.peer_b = None
             layer.local_weight = 1.0
             layer.offset = None if offset is None else offset[name].to(self.device, self.dtype)
@@ -146,8 +149,17 @@ class Task:
                 layer.a = nn.Parameter(
                     factors.get(name + ".a", a).to(self.device).clone(), requires_grad=not fixed_a
                 )
-                layer.b = nn.Parameter(factors.get(name + ".b", b).to(self.device).clone())
-                layer.scale = self.cfg.alpha / rank
+                if qr_bases is None:
+                    layer.b = nn.Parameter(factors.get(name + ".b", b).to(self.device).clone())
+                else:
+                    p = factors.get(name + ".p", b).to(self.device)
+                    if inference:
+                        # Cache the effective factor across generated tokens for this evaluation.
+                        layer.b = nn.Parameter(qr_bases[name] @ p, requires_grad=False)
+                    else:
+                        layer.qr_basis = qr_bases[name]
+                        layer.p = nn.Parameter(p.clone())
+                layer.scale = self.cfg.alpha / (rank if qr_bases is None else self.cfg.rank)
                 layer.dropout = self.cfg.dropout
 
     def configure_pair(self, local, peer, seed, *, weight=None, routers=None):
@@ -167,11 +179,11 @@ class Task:
                     route = torch.empty(2, layer.shape[1]).uniform_(-bound, bound, generator=rng)
                 layer.router = nn.Parameter(route.to(self.device).clone())
 
-    def factors(self, fixed_a=False):
+    def factors(self, fixed_a=False, *, qr=False):
         return {
             name + "." + key: getattr(layer, key).detach().cpu().clone()
             for name, layer in self.layers.items()
-            for key in (("b",) if fixed_a else ("a", "b"))
+            for key in (("b",) if fixed_a else ("a", "p" if qr else "b"))
         }
 
     def optimizer(self):

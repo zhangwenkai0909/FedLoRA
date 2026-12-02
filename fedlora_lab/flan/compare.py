@@ -39,7 +39,8 @@ def compare(root):
         seeds = sorted(groups[dataset, METHODS[0]])
         hashes = protocols[dataset].get("code_files")
         legacy = hashes is not None and "baselines/local.py" not in hashes
-        methods = tuple(m for m in METHODS if not (legacy and m == "local"))
+        methods = tuple(m for m in METHODS if m not in ("local", "fedlora_qr")
+                        or hashes is None or f"baselines/{m}.py" in hashes)
         for method in methods:
             runs = groups[dataset, method]
             if not runs or sorted(runs) != seeds:

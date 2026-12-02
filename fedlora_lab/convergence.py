@@ -17,6 +17,7 @@ STYLES = {
     "flexlora": ("FlexLoRA", "#009E73", "-", "^"),
     "flora": ("FLoRA", "#9D58A1", "-", "D"),
     "feddpa": ("FedDPA-T", "#C93636", "-", "v"),
+    "fedlora_qr": ("FedLoRA v2.1 (plain)", "#61451A", "-.", "X"),
     "fedalt": ("FedALT", "#283E83", "-", "P"),
 }
 

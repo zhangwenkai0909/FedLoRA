@@ -35,6 +35,9 @@ keep_checkpoints = 2
 dpa_local_weight = 0.5
 dpa_max_weight = 0.5
 dpa_references = 5
+qr_ranks = []
+qr_eta = 1.0
+qr_epsilon = 1e-12
 
 [smoke]
 clients = 2
