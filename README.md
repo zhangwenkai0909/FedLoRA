@@ -15,7 +15,7 @@ export HF_HOME="$XDG_CACHE_HOME/huggingface"
 export PIP_CACHE_DIR="$XDG_CACHE_HOME/pip"
 python -m venv --system-site-packages /root/venvs/fedlora
 source /root/venvs/fedlora/bin/activate
-python -m pip install -e .
+python -m pip install -e '.[plots]'
 python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(), torch.cuda.is_bf16_supported())'
 ```
 
@@ -46,7 +46,7 @@ python run_flan.py --smoke --method all --output /root/autodl-tmp/results/smoke
 
 通过 VS Code 或 SSH 登录 AutoDL 后，在仓库根目录执行 `tmux new -s fedlora`。如果未安装 tmux，先执行 `apt-get update && apt-get install -y tmux`。随后在新会话的 Bash 终端运行下面的整段命令。两个数据集和八条基线共用一张 GPU 顺序执行；每次启动都会在数据盘创建独立结果目录。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/)
 
-需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。默认值 `0` 适合调试或实例上还有其他作业的情况。两组训练和比较表写入都成功后，才会执行 AutoDL 的关机命令。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
+需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。默认值 `0` 适合调试或实例上还有其他作业的情况。两组训练、比较表写入和收敛图导出都成功后，才会执行 AutoDL 的关机命令。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
 
 ```bash
 SHUTDOWN_ON_SUCCESS=0
@@ -67,7 +67,8 @@ SHUTDOWN_ON_SUCCESS=0
   done
   python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv.tmp"
   mv "$OUT/comparison.csv.tmp" "$OUT/comparison.csv"
-  echo "两组实验完成，比较表已写入 $OUT/comparison.csv"
+  python -m fedlora_lab.convergence "$OUT"
+  echo "两组实验完成，比较表与两张收敛图已写入 $OUT"
   if [ "$SHUTDOWN_ON_SUCCESS" = 1 ]; then
     sync
     /usr/bin/shutdown
@@ -146,3 +147,19 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 - `comparison.csv` 是最终横向比较入口。两个数据集分别解释，同一数据集同时查看 P 和 TTP。论文原表使用的骨干、训练预算和 ROUGE 汇总口径可能不同。
 
 离线回归命令为 `python -m unittest discover -s tests -v`。测试临时创建随机小型 Llama，覆盖八种方法的训练、聚合、生成、断点恢复和独立重评。真实 1B 的显存、吞吐和分数以 AutoDL 实测为准。
+
+### 逐轮收敛曲线
+
+沿用 FedDPA 第 6.1 节图 3 的两个评估视角。每种方法在同一次训练中逐轮保存测试结果。绘图从第 1 轮开始，横轴为联邦方法已完成的通信轮数；集中式 LoRA 和 Local-LoRA 画在对应训练进度的评估点，实际通信量均为零。纵轴为本实验的 ROUGE-1 F1，绘图时乘以 100。图上的 70 对应 JSON 中的 0.70。[FedDPA 论文图 3](https://arxiv.org/pdf/2403.19211#page=9)
+
+- `convergence_P.png` 展示各方法在客户端自身任务上的宏平均，当前协议每个数据集有八条曲线。
+- `convergence_TTP.png` 展示各方法在全部客户端任务上的宏平均，含自己的任务。Local-LoRA 按协议只测 P，因此 TTP 图每个数据集有七条曲线。
+
+每张图按数据集分面；每个点是该轮已记录的实测分数。多个配对种子取均值，阴影为跨种子 ±1 个样本标准差。单种子只画折线。第 2 节的正式运行命令会自动输出这两张图。已有完整结果时，可在项目根目录单独运行：
+
+```bash
+python -m pip install -e '.[plots]'
+python -m fedlora_lab.convergence /实际结果目录
+```
+
+只需保留各运行的 `config.json` 和每轮的 `round-XXX/evaluation.json`。工具会检查实验协议、轮号、种子和基线是否齐全，缺轮时报错。绘图可在 CPU 上完成。

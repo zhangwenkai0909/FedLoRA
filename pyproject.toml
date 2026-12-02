@@ -13,4 +13,5 @@ dependencies = ["flwr==1.44.0", "torch==2.8.0", "transformers==4.57.6", "hugging
 include = ["fedlora_lab*"]
 
 [project.optional-dependencies]
+plots = ["matplotlib==3.10.7"]
 quantized = ["accelerate>=1,<2", "bitsandbytes>=0.45,<1"]
