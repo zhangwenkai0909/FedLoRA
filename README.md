@@ -47,8 +47,8 @@ methods = ["fedit", "fedlora_qr"]
 只跑其中一组时，把 `datasets` 改为 `["dataset1"]` 或 `["dataset2"]`。方法可从第 4 节的九个标识中任选，或用 `methods = ["all"]`。两项列表都需要至少一个值，同一项只能出现一次。学习率、轮数、模型路径等仍在 `configs/flan.toml` 中配置。
 
 ```bash
-# 使用 pyproject.toml 中的选择
-python run_flan.py
+# 使用 pyproject.toml 中的选择，训练完成后导出表格与收敛图
+python run_flan.py --report
 # 临时只跑 Dataset 2 的两种方法
 python run_flan.py --dataset dataset2 --method fedit fedlora_qr
 ```
@@ -81,10 +81,7 @@ SHUTDOWN_ON_SUCCESS=0
   echo "本次结果目录：$OUT"
   exec >> "$OUT/train.log" 2>&1
 
-  python run_flan.py --output "$OUT"
-  python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv.tmp"
-  mv "$OUT/comparison.csv.tmp" "$OUT/comparison.csv"
-  python -m fedlora_lab.convergence "$OUT"
+  python run_flan.py --output "$OUT" --report
   if [ "$SHUTDOWN_ON_SUCCESS" = 1 ]; then
     sync
     /usr/bin/shutdown
@@ -175,6 +172,18 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 
 离线回归命令为 `python -m unittest discover -s tests -v`。测试临时创建随机小型 Llama，覆盖九种方法的训练、聚合、生成、断点恢复和独立重评。真实 1B 的显存、吞吐和分数以 AutoDL 实测为准。
 
+### 最终轮分任务表和并排收敛图
+
+每个选中的数据集导出三份文件，Dataset 1 的文件名如下。Dataset 2 的文件名中使用 `dataset2`。
+
+| 文件 | 内容 |
+|---|---|
+| `table_dataset1.png` | 按 Personalization 和 Test-Time Personalization 分区，每行一种方法、每列一个客户端（以其本地任务命名），末列为 Average。每个分区逐列加粗显示到两位小数的最高分，包括并列。 |
+| `table_dataset1.csv` | 同一张表的数值版本，列名为八个原始任务 ID，单位为 ROUGE-1 F1 × 100。 |
+| `convergence_dataset1.png` | 同一数据集的两个面板，左边是逐轮 P，右边是逐轮 TTP。仅选择 Local-LoRA 时生成 P 单面板。 |
+
+以第 i 列为例，P 是该客户端模型在自身任务上的分数 $R_{ii}$；TTP 是**同一个客户端模型**在全部八项任务上的均值 $\sum_j R_{ij}/8$。因此共享模型的 TTP 在八个客户端列上相同；Local-LoRA 只出现在 P 分区。Average 在舍入前计算，并与 `comparison.csv` 中同一方法的指标换算到 0–100 后核对。多种子时先按对应客户端取各配对种子的均值。百分制 ROUGE-1 F1 沿用仓库的评估协议。表和图的排版参考 [FedDPA 表 1、表 2 和图 3](https://arxiv.org/pdf/2403.19211#page=8)。
+
 ### 逐轮收敛曲线
 
 沿用 FedDPA 第 6.1 节图 3 的两个评估视角。每种方法在同一次训练中逐轮保存测试结果。绘图从第 1 轮开始，横轴为联邦方法已完成的通信轮数；集中式 LoRA 和 Local-LoRA 画在对应训练进度的评估点，实际通信量均为零。纵轴为本实验的 ROUGE-1 F1，绘图时乘以 100。图上的 70 对应 JSON 中的 0.70。[FedDPA 论文图 3](https://arxiv.org/pdf/2403.19211#page=9)
@@ -187,8 +196,7 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 ```bash
 python -m pip install -e '.[plots]'
 OUT=/实际结果目录
-python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv"
-python -m fedlora_lab.convergence "$OUT"
+python -m fedlora_lab.report "$OUT"
 ```
 
 每次正式训练启动时都会把最终生效的数据集、方法和种子保存到结果目录的 `task-plans/`，包括命令行覆盖。请连同各运行的 `config.json` 和每轮的 `round-XXX/evaluation.json` 一起保留。之后编辑 `pyproject.toml` 不会改变历史报告。

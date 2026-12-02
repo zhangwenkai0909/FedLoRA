@@ -47,15 +47,44 @@ def load_history(root):
     return history
 
 
-def plot_convergence(root):
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
+def draw_curves(ax, history, metric, dataset):
     from matplotlib.ticker import MaxNLocator
 
-    history = load_history(root)
+    handles = {}
+    for method, (label, color, style, marker) in STYLES.items():
+        points = history.get((metric, dataset, method))
+        if not points:
+            continue
+        rounds = sorted(points)
+        means = [100 * statistics.mean(points[r]) for r in rounds]
+        line, = ax.plot(rounds, means, color=color, linestyle=style, marker=marker,
+                        markersize=3.4, linewidth=1.6, label=label)
+        handles[label] = line
+        if len(points[rounds[0]]) > 1:
+            sd = [100 * statistics.stdev(points[r]) for r in rounds]
+            ax.fill_between(rounds, [m - s for m, s in zip(means, sd)],
+                            [m + s for m, s in zip(means, sd)], color=color, alpha=0.09)
+    ax.set_xlabel("Communication round / control checkpoint" if any(
+        (metric, dataset, method) in history for method in ("local", "centralized")
+    ) else "Communication rounds")
+    last = max(rounds)
+    ticks = MaxNLocator(integer=True, nbins=6).tick_values(1, last) if last > 1 else []
+    ax.set_xticks(sorted({1, last, *(int(t) for t in ticks if 1 < t < last)}))
+    ax.grid(axis="y", alpha=0.22)
+    ax.spines[["right", "top"]].set_visible(False)
+    return handles
+
+
+def plot_convergence(root, *, history=None, destination=None):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    if history is None:
+        history = load_history(root)
+    destination = destination or root
     outputs = []
     for metric, title in (("P", "Personalization"), ("TTP", "Test-time personalization")):
-        path = root / f"convergence_{metric}.png"
+        path = destination / f"convergence_{metric}.png"
         datasets = sorted({dataset for key, dataset, _ in history if key == metric})
         if not datasets:
             path.unlink(missing_ok=True)
@@ -65,26 +94,8 @@ def plot_convergence(root):
         axes = fig.subplots(1, len(datasets), sharey=True, squeeze=False)[0]
         handles = {}
         for ax, dataset in zip(axes, datasets, strict=True):
-            for method, (label, color, style, marker) in STYLES.items():
-                points = history.get((metric, dataset, method))
-                if not points:
-                    continue
-                rounds = sorted(points)
-                means = [100 * statistics.mean(points[r]) for r in rounds]
-                line, = ax.plot(rounds, means, color=color, linestyle=style, marker=marker,
-                                markersize=3.4, linewidth=1.6, label=label)
-                handles[label] = line
-                if len(points[rounds[0]]) > 1:
-                    sd = [100 * statistics.stdev(points[r]) for r in rounds]
-                    ax.fill_between(rounds, [m - s for m, s in zip(means, sd)],
-                                    [m + s for m, s in zip(means, sd)], color=color, alpha=0.09)
+            handles.update(draw_curves(ax, history, metric, dataset))
             ax.set_title(dataset.replace("dataset", "Dataset "))
-            ax.set_xlabel("Communication round / control checkpoint")
-            last = max(rounds)
-            ticks = MaxNLocator(integer=True, nbins=6).tick_values(1, last)
-            ax.set_xticks(sorted({1, last, *(int(t) for t in ticks if 1 < t < last)}))
-            ax.grid(axis="y", alpha=0.22)
-            ax.spines[["right", "top"]].set_visible(False)
         axes[0].set_ylabel("ROUGE-1 F1 (0–100)")
         fig.suptitle(f"{title} ({metric})")
         fig.legend(handles.values(), handles.keys(), loc="outside lower center", ncols=4,

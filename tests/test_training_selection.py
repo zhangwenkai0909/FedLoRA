@@ -40,6 +40,11 @@ class TrainingSelectionTest(unittest.TestCase):
         self.assertEqual(self.calls("--method", "flora", "local"),
                          [(ds, ["flora", "local"]) for ds in ["dataset2", "dataset1"]])
 
+    def test_report_exports_once_for_selected_datasets(self):
+        with patch("fedlora_lab.report.export", return_value=[]) as export:
+            self.assertEqual(len(self.calls("--report")), 2)
+            export.assert_called_once_with(self.project.parent)
+
     def test_invalid_plan_stops_before_training(self):
         for datasets, methods in [([], ["fedit"]), (["dataset3"], ["fedit"]),
                                   (["dataset1"], ["fedit", "fedit"]), (["dataset1"], "local"),

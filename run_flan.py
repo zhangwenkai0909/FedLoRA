@@ -33,6 +33,7 @@ def main():
     p.add_argument("--config", type=Path)
     p.add_argument("--method", choices=["all", *METHODS], nargs="+")
     p.add_argument("--dataset", choices=TASKS, nargs="+")
+    p.add_argument("--report", action="store_true", help="Export final tables and figures after formal training")
     p.add_argument("--smoke", action="store_true")
     for key in ("model-path", "model-name", "data-root", "output", "device"):
         p.add_argument("--" + key)
@@ -72,6 +73,9 @@ def main():
     settings = tomllib.loads((config_path or DEFAULT).read_text())
     resume, evaluation = args.pop("resume", None), args.pop("evaluate", None)
     inspect = args.pop("check", False)
+    report = args.pop("report", False)
+    if report and (inspect or resume or evaluation or args.get("smoke")):
+        p.error("--report is for a new formal training task; export existing results with python -m fedlora_lab.report")
     checkpoint = resume or evaluation
     method_override = args.pop("method", None)
     if checkpoint:
@@ -162,6 +166,10 @@ def main():
         plan_path.replace(directory / f"{digest}.json")
     for dataset in datasets:
         run(SimpleNamespace(**{**config, "dataset": dataset}), methods, resume, evaluation, inspect)
+    if report:
+        from fedlora_lab.report import export
+        for path in export(Path(cfg.output).expanduser()):
+            print(path)
 
 
 if __name__ == "__main__":
