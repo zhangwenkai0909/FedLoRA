@@ -15,3 +15,10 @@ include = ["fedlora_lab*"]
 [project.optional-dependencies]
 plots = ["matplotlib==3.10.7"]
 quantized = ["accelerate>=1,<2", "bitsandbytes>=0.45,<1"]
+
+[tool.fedlora.training]
+datasets = ["dataset1", "dataset2"]
+methods = [
+    "centralized", "fedit", "ffalora", "flexlora", "flora",
+    "feddpa", "fedalt", "local", "fedlora_qr",
+]

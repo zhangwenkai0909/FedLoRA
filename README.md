@@ -34,22 +34,42 @@ python run_flan.py --check --dataset dataset2
 
 启动前检查权重及 tokenizer 指纹、正式数据和输出长度。两组 JSONL 与来源清单随 Git 分发。若需从作者固定版本重建，可在一个新目录执行 `python -m fedlora_lab.flan.data prepare --dataset dataset1 --root /path/to/new-data`，随后用 `--data-root` 指定该目录。模型权重约 2.47 GB，准备好的两组数据合计约 3.2 MiB。[模型文件](https://huggingface.co/meta-llama/Llama-3.2-1B/tree/4e20de362430cd3b72f300e6b0f18e50e7166e08) · [原始数据](https://github.com/Lydia-yang/FedDPA/tree/cf638c11ecf931b2a3be841d3062912b855f3a8d/data)
 
-## 2. 启动九条基线并导出比较表
+## 2. 选择本次训练的数据集与基线
+
+编辑仓库根目录 `pyproject.toml` 中的 `[tool.fedlora.training]`。默认选中两个数据集和全部九种方法。下面的例子会在同一张 GPU 上顺序训练 4 次，每个数据集与方法组合各有一个结果目录。
+
+```toml
+[tool.fedlora.training]
+datasets = ["dataset1", "dataset2"]
+methods = ["fedit", "fedlora_qr"]
+```
+
+只跑其中一组时，把 `datasets` 改为 `["dataset1"]` 或 `["dataset2"]`。方法可从第 4 节的九个标识中任选，或用 `methods = ["all"]`。两项列表都需要至少一个值，同一项只能出现一次。学习率、轮数、模型路径等仍在 `configs/flan.toml` 中配置。
+
+```bash
+# 使用 pyproject.toml 中的选择
+python run_flan.py
+# 临时只跑 Dataset 2 的两种方法
+python run_flan.py --dataset dataset2 --method fedit fedlora_qr
+```
+
+命令行的 `--dataset`、`--method` 分别覆盖对应列表；只传一项时，另一项沿用项目选择。显式传入 `--config` 时，该文件的 `[experiment].dataset` 优先于项目的数据集列表。`--check` 和 `--smoke` 同样支持任务选择；`--resume` 和 `--evaluate` 始终使用检查点记录的单个数据集与方法。
 
 先用实际 1B 模型跑 smoke。两个客户端、两轮、每端 8 条训练与 4 条测试样本，第二轮覆盖 FedDPA 私有训练和 FedALT 的其他端聚合。
 
 ```bash
-python run_flan.py --smoke --method all --output /root/autodl-tmp/results/smoke
+python run_flan.py --smoke --dataset dataset1 --method all --output /root/autodl-tmp/results/smoke
 ```
 
 ### AutoDL 后台训练、监控与自动关机
 
-通过 VS Code 或 SSH 登录 AutoDL 后，在仓库根目录执行 `tmux new -s fedlora`。如果未安装 tmux，先执行 `apt-get update && apt-get install -y tmux`。随后在新会话的 Bash 终端运行下面的整段命令。两个数据集和九条基线共用一张 GPU 顺序执行；每次启动都会在数据盘创建独立结果目录。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/)
+通过 VS Code 或 SSH 登录 AutoDL 后，在仓库根目录执行 `tmux new -s fedlora`。如果未安装 tmux，先执行 `apt-get update && apt-get install -y tmux`。随后在新会话的 Bash 终端运行下面的整段命令。本次选中的组合共用一张 GPU 顺序执行；每次启动都会在数据盘创建独立结果目录。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/)
 
-需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。默认值 `0` 适合调试或实例上还有其他作业的情况。两组训练、比较表写入和收敛图导出都成功后，才会执行 AutoDL 的关机命令。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
+需要在训练成功后自动关闭**整台实例**时，将第一行的 `0` 改为 `1`。保持 `0` 时实例会继续运行。若每组选定的数据集都运行九条基线，可将 `EXPORT_FULL_COMPARISON` 设为 `1`，在关机前导出完整比较表和收敛图。部分基线的逐轮指标直接查看各运行目录的 `round-*/evaluation.json`。任一训练或汇总步骤失败，实例保持运行并继续计费，错误保存在本次的 `train.log`。[AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
 
 ```bash
 SHUTDOWN_ON_SUCCESS=0
+EXPORT_FULL_COMPARISON=0
 (
   set -e
   source /root/venvs/fedlora/bin/activate
@@ -62,13 +82,12 @@ SHUTDOWN_ON_SUCCESS=0
   echo "本次结果目录：$OUT"
   exec >> "$OUT/train.log" 2>&1
 
-  for ds in dataset1 dataset2; do
-    python run_flan.py --dataset "$ds" --method all --output "$OUT"
-  done
-  python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv.tmp"
-  mv "$OUT/comparison.csv.tmp" "$OUT/comparison.csv"
-  python -m fedlora_lab.convergence "$OUT"
-  echo "两组实验完成，比较表与两张收敛图已写入 $OUT"
+  python run_flan.py --output "$OUT"
+  if [ "$EXPORT_FULL_COMPARISON" = 1 ]; then
+    python -m fedlora_lab.flan.compare "$OUT" > "$OUT/comparison.csv.tmp"
+    mv "$OUT/comparison.csv.tmp" "$OUT/comparison.csv"
+    python -m fedlora_lab.convergence "$OUT"
+  fi
   if [ "$SHUTDOWN_ON_SUCCESS" = 1 ]; then
     sync
     /usr/bin/shutdown

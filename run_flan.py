@@ -11,14 +11,26 @@ from fedlora_lab.aggregation import METHODS
 from fedlora_lab.flan.data import TASKS
 from fedlora_lab.flan.runner import run
 
-DEFAULT = Path(__file__).resolve().parent / "configs/flan.toml"
+ROOT = Path(__file__).resolve().parent
+DEFAULT = ROOT / "configs/flan.toml"
+PROJECT = ROOT / "pyproject.toml"
+
+
+def selection(parser, key, values, choices):
+    if not isinstance(values, list) or not values:
+        parser.error(f"{key} must be a non-empty list")
+    if any(not isinstance(v, str) or v not in choices for v in values):
+        parser.error(f"Invalid {key}: {values!r}. Choose from {', '.join(choices)}")
+    if len(values) != len(set(values)):
+        parser.error(f"Duplicate entries in {key}: {values!r}")
+    return values
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
-    p.add_argument("--config", type=Path, default=DEFAULT)
-    p.add_argument("--method", choices=["all", *METHODS])
-    p.add_argument("--dataset", choices=TASKS)
+    p.add_argument("--config", type=Path)
+    p.add_argument("--method", choices=["all", *METHODS], nargs="+")
+    p.add_argument("--dataset", choices=TASKS, nargs="+")
     p.add_argument("--smoke", action="store_true")
     for key in ("model-path", "model-name", "data-root", "output", "device"):
         p.add_argument("--" + key)
@@ -54,16 +66,18 @@ def main():
     g.add_argument("--resume", type=Path, help="Resume a completed round's checkpoint.pt")
     g.add_argument("--evaluate", type=Path, help="Evaluate a checkpoint without any training")
     args = vars(p.parse_args())
-    settings = tomllib.loads(args.pop("config").read_text())
+    config_path = args.pop("config", None)
+    settings = tomllib.loads((config_path or DEFAULT).read_text())
     resume, evaluation = args.pop("resume", None), args.pop("evaluate", None)
     inspect = args.pop("check", False)
     checkpoint = resume or evaluation
-    method = args.pop("method", "all")
+    method_override = args.pop("method", None)
     if checkpoint:
         saved = json.loads((checkpoint.parent.parent / "config.json").read_text())
-        if method not in ("all", saved["algorithm"]):
+        if method_override not in (None, ["all"], [saved["algorithm"]]):
             p.error("Checkpoint belongs to another method")
-        method = saved["algorithm"]
+        methods = [saved["algorithm"]]
+        datasets = [saved["dataset"]]
         config = {
             k: saved.get(k, settings["experiment"].get(k)) for k in (*settings["experiment"], "smoke", "auto_length", "flex_ranks")
         }
@@ -72,6 +86,13 @@ def main():
                 "Resume/evaluation use the recorded configuration; only asset paths may be relocated"
             )
     else:
+        plan = tomllib.loads(PROJECT.read_text())["tool"]["fedlora"]["training"]
+        datasets = plan.get("datasets")
+        if config_path and "dataset" in settings["experiment"]:
+            datasets = [settings["experiment"]["dataset"]]
+        datasets = selection(p, "datasets", args.pop("dataset", datasets), TASKS)
+        methods = method_override or plan.get("methods")
+        methods = list(METHODS) if methods == ["all"] else selection(p, "methods", methods, METHODS)
         smoke = args.pop("smoke", False)
         config = {
             **settings["experiment"],
@@ -118,16 +139,18 @@ def main():
     ):
         p.error("Invalid validation ratio, dropout or weight decay")
     if cfg.flex_ranks and (
-        len(cfg.flex_ranks) != cfg.clients or min(cfg.flex_ranks) < 1 or method != "flexlora"
+        len(cfg.flex_ranks) != cfg.clients or min(cfg.flex_ranks) < 1 or methods != ["flexlora"]
     ):
         p.error(
             "Use --method flexlora with one positive rank per client for a separate heterogeneous run"
         )
     if cfg.qr_ranks and (
-        len(cfg.qr_ranks) != cfg.clients or min(cfg.qr_ranks) < 1 or method != "fedlora_qr"
+        len(cfg.qr_ranks) != cfg.clients or min(cfg.qr_ranks) < 1 or methods != ["fedlora_qr"]
     ):
         p.error("Use --method fedlora_qr with one positive rank per client for a separate rank study")
-    run(cfg, METHODS if method == "all" else (method,), resume, evaluation, inspect)
+    print(f"Datasets: {', '.join(datasets)} | Methods: {', '.join(methods)}", flush=True)
+    for dataset in datasets:
+        run(SimpleNamespace(**{**config, "dataset": dataset}), methods, resume, evaluation, inspect)
 
 
 if __name__ == "__main__":
