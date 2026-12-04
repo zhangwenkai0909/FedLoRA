@@ -106,6 +106,18 @@ python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 
 默认每个运行保留最近两轮可恢复的 checkpoint，先完成新一轮落盘再移除较早的权重，所有轮次保留预测和指标。可用 `--keep-checkpoints 0` 保留全部权重。单个稠密 FP32 Q/V 更新约 320 MiB；在 50 GB 数据盘上建议保留默认值，并在增加种子前检查剩余空间。恢复会核对方法、模型、数据、运行环境与代码版本，支持用参数重新指定模型和数据目录。
 
+### 在 AutoDL 测一个 FedIT 客户端的训练显存峰值
+
+激活训练环境并在仓库根目录执行：
+
+```bash
+python profile_fedit_memory.py --dataset dataset1 --client 0
+```
+
+每次启动一个独立进程，加载正式配置的模型和数据，只执行所选客户端的第 1 轮本地 FedIT 训练。默认 300 条训练样本、150 个优化步、micro-batch 4、BF16、梯度检查点开启。客户端编号为 0–7；测试另一个任务可换编号再运行。每个客户端的序列长度分布不同。无聚合、生成评估或训练检查点。可用 `--model-path`、`--data-root` 覆盖资产路径。
+
+终端以 GiB 显示结果，JSON 默认写入 `/root/autodl-tmp/results/flan/memory-profiles/`，保留原始字节数。`before_training_allocated` 为加载基座后的训练前占用，`peak_allocated` 是含基座和训练临时张量的总峰值，`extra_peak_allocated` 是相对训练前的增量。`peak_reserved` 包含 PyTorch 分配器缓存。两种峰值仅覆盖训练区间的 PyTorch 显存；CUDA 上下文及其他进程的占用可在另一终端用 `nvidia-smi` 观察。
+
 ## 3. 数据、模型和公平预算
 
 每组数据有 8 个客户端，每端对应一个任务，保留作者的 300 条训练与 200 条测试样本及各自顺序。每组共 2,400 条训练与 1,600 条测试。两组独立训练、独立报告。验证集占比为 0，按预先指定的最终轮比较。
