@@ -13,7 +13,7 @@ def summarize(folders):
         if cfg["smoke"]:
             raise ValueError("Smoke scores do not belong in the formal seed summary")
         comparison = {
-            k: v for k, v in cfg.items() if k not in {"seed", "output", "model_path", "data_root"}
+            k: v for k, v in cfg.items() if k not in {"seed", "output", "model_path", "data_root", "parallel_clients", "worker_cpus"}
         }
         if protocol is not None and comparison != protocol:
             raise ValueError("Different method, dataset, budget or environment")

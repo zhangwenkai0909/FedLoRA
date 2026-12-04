@@ -7,20 +7,20 @@ import math
 import platform
 import tempfile
 import time
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 
 import torch
-from flwr.app import ArrayRecord, Message, MetricRecord, RecordDict
-from flwr.clientapp import ClientApp
+from flwr.app import ArrayRecord, Message, RecordDict
 from flwr.serverapp import ServerApp
 from flwr.supercore.task_identity import TaskIdentity
 
 from ..aggregation import LayerState
-from ..baselines import centralized, fedalt, feddpa, fedlora_qr, local
+from ..baselines import centralized, fedalt, fedlora_qr, local
 from ..local_grid import LocalGrid, context
 from .data import TASKS, select_splits, validate
-from .evaluation import evaluate
+from .client import ClientWorker
 from .model import Task, encode
 
 
@@ -79,82 +79,32 @@ class Experiment:
         self.opt_state = self.scaler_state = None
         self.merged = {}
         self.merged_version = 0
-        self.client = ClientApp()
-        self.client.train()(self.fit_client)
-        if method == "fedlora_qr":
-            self.client.train("install")(self.install_qr)
-        self.grid = LocalGrid({}, self.client, cfg.clients)
-        self.up = self.down = 0
+        self.grid = LocalGrid(None, cfg.clients)
 
-    def install_qr(self, msg, ctx):
-        return fedlora_qr.install(self, msg, ctx)
+    @property
+    def label(self):
+        return f"{self.cfg.dataset}/{self.method} round={self.round}/{self.cfg.rounds}"
 
-    def fit_client(self, msg, ctx):
-        i = ctx.node_config["id"]
-        payload = msg.content["arrays"].to_torch_state_dict()
-        update, metrics = self.train_client(i, payload)
-        reply = RecordDict({"arrays": ArrayRecord(update), "metrics": MetricRecord(metrics)})
-        return Message(reply, reply_to=msg)
-
-    def train_client(self, i, payload):
-        rank = self.ranks[i]
-        cfg = self.cfg
-        seed = cfg.seed
-        if self.method == "flora":
-            seed += (self.round - 1) * 10000
-            if self.round > 1 and self.merged_version != self.round - 1:
-                if self.merged_version != self.round - 2:
-                    raise RuntimeError("Skipped a stacked broadcast")
-                self.merged = {
-                    n: self.merged.get(n, 0) + payload[n + ".stack_b"] @ payload[n + ".stack_a"]
-                    for n in self.layers
-                }
-                self.merged_version = self.round - 1
-        fixed = self.method == "ffalora"
-        # Server factors are expressed in alpha/default_rank units. Convert
-        # dispatched B to alpha/client_rank units before heterogeneous training.
-        if self.method == "flexlora" and rank != cfg.rank:
-            payload = {
-                k: v * (rank / cfg.rank) if k.endswith(".b") else v for k, v in payload.items()
-            }
-        base = self.offset(self.merged) if self.merged else None
-        start = time.perf_counter()
-        steps = self.local_steps[i]
-        train_seed = cfg.seed + 10000 * self.round + i
-        if self.method == "feddpa":
-            update, loss, tokens = feddpa.train(self, i, payload, steps, train_seed)
-        elif self.method == "fedalt":
-            update, loss, tokens = fedalt.train(self, i, payload, steps, train_seed)
-        elif self.method == "fedlora_qr":
-            fedlora_qr.configure(self, i)
-            loss, tokens = self.task.train(self.train[i], steps, train_seed)
-            update = self.task.factors(qr=True)
+    @contextmanager
+    def execution(self, parallel):
+        shared = dict(train=self.train, val=self.val, train_rows=self.train_rows, tests=self.tests,
+                      ranks=self.ranks, local_steps=self.local_steps, qr_bases=self.qr_bases)
+        if parallel:
+            self.task = None
+            gc.collect()
+            if self.cfg.device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            with self.grid.workers(ClientWorker, self.cfg, self.method, shared):
+                yield
         else:
-            self.task.configure(payload, rank, seed, fixed, base)
-            loss, tokens = self.task.train(self.train[i], steps, train_seed)
-            update = self.task.factors(fixed)
-        metrics = dict(
-            train_loss=loss,
-            tokens=tokens,
-            steps=self.local_steps[i],
-            training_time=time.perf_counter() - start,
-            trainable_parameters=self.count(),
-        )
-        val = self.task.validation(self.val[i])
-        if val is not None:
-            metrics["validation_loss"] = val
-        return update, metrics
+            self.grid.worker = ClientWorker(self.cfg, self.method, shared, self.task)
+            try:
+                yield
+            finally:
+                self.grid.worker = None
 
     def count(self):
         return sum(p.numel() for p in self.task.model.parameters() if p.requires_grad)
-
-    def offset(self, unscaled):
-        return {n: d * (self.cfg.alpha / self.cfg.rank) for n, d in unscaled.items()}
-
-    def global_model(self):
-        self.task.configure(
-            {}, 0, 0, offset=self.offset({n: s.delta for n, s in self.layers.items()})
-        )
 
     def metadata(self):
         return dict(
@@ -168,24 +118,37 @@ class Experiment:
             budget=self.cfg.budget,
         )
 
-    def federate(self):
-        updates, logs = [], []
-        weights = [len(r) / sum(map(len, self.train)) for r in self.train]
+    def collect_clients(self):
+        """Take one round snapshot and wait for every logical client before consuming replies."""
+        updates, logs, messages = [], [], []
         aggregate_method = "fedit" if self.method == "feddpa" else self.method
+        base = None
+        if self.method == "flora" and self.round > 1:
+            # The server already accumulated the same stacked product in the previous round.
+            self.merged = {n: s.delta for n, s in self.layers.items()}
+            self.merged_version = self.round - 1
+            base = {n: d * (self.cfg.alpha / self.cfg.rank) for n, d in self.merged.items()}
         for i, rank in enumerate(self.ranks):
-            payload = self.peers[i] if self.method in ("fedalt", "fedlora_qr") else {
-                f"{n}.{k}": v.contiguous()
-                for n, s in self.layers.items()
-                for k, v in s.dispatch(aggregate_method, rank).items()
-            }
-            arrays = ArrayRecord(payload)
-            rec = RecordDict({"arrays": arrays})
-            msg = Message(rec, dst_node_id=i + 1, message_type="train")
-            (reply,) = self.grid.send_and_receive([msg])
-            if reply.has_error():
-                raise RuntimeError(str(reply.error))
+            if self.method == "local":
+                payload = self.private.get(i, {})
+            elif self.method in ("fedalt", "fedlora_qr"):
+                payload = self.peers[i]
+            else:
+                payload = {
+                    f"{n}.{k}": v.contiguous()
+                    for n, s in self.layers.items()
+                    for k, v in s.dispatch(aggregate_method, rank).items()
+                }
+            messages.append(Message(RecordDict({"arrays": ArrayRecord(payload)}), dst_node_id=i + 1,
+                                    message_type="train", group_id=str(self.round)))
+        private = self.private if self.method in ("fedalt", "feddpa", "fedlora_qr") else {}
+        replies = self.grid.send_and_receive(messages, private, base, self.label)
+        for i, (reply, state) in enumerate(replies):
+            rank = self.ranks[i]
             result = reply.content["arrays"]
             update = result.to_torch_state_dict()
+            if state is not None:
+                self.private[i] = state
             if self.method == "flexlora" and rank != self.cfg.rank:
                 update = {
                     k: v * (self.cfg.rank / rank) if k.endswith(".b") else v
@@ -202,11 +165,18 @@ class Experiment:
                     "lora_rank": rank,
                     "validation_loss": None,
                     **dict(reply.content["metrics"]),
-                    "uplink_bytes": result.count_bytes(),
-                    "downlink_bytes": arrays.count_bytes(),
+                    "uplink_bytes": result.count_bytes() if self.method != "local" else 0,
+                    "downlink_bytes": messages[i].content["arrays"].count_bytes() if self.method != "local" else 0,
                 }
             )
+        return updates, logs
+
+    def federate(self):
+        updates, logs = self.collect_clients()
         start = time.perf_counter()
+        total = sum(map(len, self.train))
+        weights = [len(rows) / total for rows in self.train]
+        aggregate_method = "fedit" if self.method == "feddpa" else self.method
         if self.method == "fedlora_qr":
             fedlora_qr.aggregate_and_deliver(self, updates, weights, logs)
             return logs, time.perf_counter() - start
@@ -223,27 +193,14 @@ class Experiment:
         return logs, time.perf_counter() - start
 
     def score(self, folder):
-        def activate(i):
-            if self.method == "fedlora_qr":
-                fedlora_qr.configure(self, i, inference=True)
-            elif self.method == "local":
-                self.task.configure(self.private[i], self.cfg.rank, self.cfg.seed)
-            elif self.method == "fedalt":
-                fedalt.activate(self, i, self.peers[i])
-            elif i in self.private:
-                self.task.configure_pair(self.private[i], shared, self.cfg.seed, weight=1.0)
-                return feddpa.InstanceMixer(self, i)
-            else:
-                self.global_model()  # FedDPA warm-up round has only a shared adapter.
-
+        offset = {}
+        if self.method not in ("fedalt", "local", "fedlora_qr"):
+            if self.method != "feddpa" or len(self.private) < self.cfg.clients:
+                offset = {n: s.delta * (self.cfg.alpha / self.cfg.rank) for n, s in self.layers.items()}
         shared = {}
         if self.method == "feddpa":
             shared = {f"{n}.{k}": getattr(s, k) for n, s in self.layers.items() for k in ("a", "b")}
-        personal = self.method in ("fedalt", "local", "fedlora_qr") or (self.method == "feddpa" and bool(self.private))
-        if not personal:
-            self.global_model()
-        return evaluate(self.task, self.tests, folder, self.metadata(),
-                        activate=activate if personal else None, own_task_only=self.method == "local")
+        return self.grid.evaluate(folder, self.metadata(), self.private, self.peers, offset, shared)
 
     def restore(self, checkpoint):
         if self.qr_bases and checkpoint.get("qr_fingerprints") != self.qr_fingerprints:
@@ -260,32 +217,50 @@ class Experiment:
 
     def execute(self, grid, ctx):
         self.grid = grid
+        started = time.perf_counter()
+        cuda = self.cfg.device.startswith("cuda")
         for self.round in range(self.completed + 1, self.cfg.rounds + 1):
-            if self.task.device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats()
+            round_start = time.perf_counter()
+            print(f"{self.label} started", flush=True)
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(self.cfg.device)
             if self.method == "centralized":
                 logs, elapsed = centralized.train_round(self)
             elif self.method == "local":
                 logs, elapsed = local.train_round(self)
             else:
                 logs, elapsed = self.federate()
+            training_wall = time.perf_counter() - round_start - elapsed
+            sum_training = sum(row["training_time"] for row in logs)
+            train_peak = max(row.get("peak_allocated_bytes", 0) for row in logs)
+            if cuda:
+                train_peak = max(train_peak, torch.cuda.max_memory_allocated(self.cfg.device))
             destination = self.folder / f"round-{self.round:03d}"
             with tempfile.TemporaryDirectory(dir=self.folder) as scratch:
                 stage = Path(scratch) / "complete"
                 stage.mkdir()
-                result = self.score(stage)
+                begin_eval = time.perf_counter()
+                result, eval_peak = self.score(stage)
+                evaluation_time = time.perf_counter() - begin_eval
                 # Numerical rank of the complete deployed update, including FLoRA history.
                 ranks = {
-                    n: int(torch.linalg.matrix_rank(s.delta.to(self.task.device)).item())
+                    n: int(torch.linalg.matrix_rank(s.delta.to(self.cfg.device)).item())
                     for n, s in self.layers.items() if self.method not in ("fedalt", "local", "fedlora_qr")
                 }
-                peak = torch.cuda.max_memory_allocated() if self.task.device.type == "cuda" else 0
+                peak = max(train_peak, eval_peak, torch.cuda.max_memory_allocated(self.cfg.device) if cuda else 0)
+                if cuda and self.grid.actors:
+                    torch.cuda.empty_cache()  # Release driver-side rank/SVD workspace for the next round.
                 dump(
                     stage / "round.json",
                     {
                         **self.metadata(),
                         "training": logs,
+                        "ray_actor_count": len(self.grid.actors),
+                        "training_wall_seconds": training_wall,
+                        "client_training_seconds_sum": sum_training,
                         "aggregation_time": elapsed,
+                        "evaluation_time": evaluation_time,
+                        "evaluation_peak_allocated_bytes": eval_peak,
                         "global_numerical_rank": ranks,
                         "peak_gpu_memory": peak,
                         "mean_rouge1": result["mean_rouge1"],
@@ -309,7 +284,12 @@ class Experiment:
             if self.cfg.keep_checkpoints > 0 and self.round > self.cfg.keep_checkpoints:
                 old = self.folder / f"round-{self.round - self.cfg.keep_checkpoints:03d}" / "checkpoint.pt"
                 old.unlink(missing_ok=True)
-            print(f"{destination}: ROUGE-1 {result['mean_rouge1']:.4f}", flush=True)
+            wall = time.perf_counter() - started
+            eta = wall * (self.cfg.rounds - self.round) / (self.round - self.completed)
+            print(f"{self.label} training_wall_s={training_wall:.2f} client_sum_s={sum_training:.2f} "
+                  f"aggregation_s={elapsed:.2f} evaluation_s={evaluation_time:.2f} "
+                  f"elapsed_s={wall:.2f} eta_s={eta:.2f} process_peak_bytes={peak} "
+                  f"{destination}: ROUGE-1 {result['mean_rouge1']:.4f}", flush=True)
 
 
 def run(cfg, methods, resume, evaluation, inspect=False):
@@ -382,6 +362,7 @@ def run(cfg, methods, resume, evaluation, inspect=False):
             python=platform.python_version(),
             transformers=version("transformers"),
             flower=version("flwr"),
+            ray=version("ray"),
             cuda=torch.version.cuda,
             device=torch.cuda.get_device_name(task.device) if task.device.type == "cuda" else "cpu",
         ),
@@ -427,6 +408,8 @@ def run(cfg, methods, resume, evaluation, inspect=False):
                 sort_keys=True,
             ).encode()
         ).hexdigest()
+        if task is None:
+            task = Task(cfg)
         experiment = Experiment(cfg, task, splits, method, folder)
         experiment.signature = signature
         if existing:
@@ -452,16 +435,21 @@ def run(cfg, methods, resume, evaluation, inspect=False):
                 ),
             )
         print(f"Experiment: {folder}", flush=True)
-        if evaluation:
-            target = Path(tempfile.mkdtemp(prefix="eval-", dir=folder))
-            experiment.score(target)
-            print(target)
-        else:
-            if resume and (folder / f"round-{experiment.completed + 1:03d}").exists():
-                raise ValueError("Resume the latest complete round")
-            server = ServerApp()
-            server.main()(experiment.execute)
-            server(experiment.grid, context(0, {}))
-            del server
+        parallel = min(cfg.parallel_clients, cfg.clients) > 1 and method != "centralized" and not evaluation
+        if parallel:
+            # Release the bootstrap model before the first actor allocates its model.
+            task = None
+        with experiment.execution(parallel):
+            if evaluation:
+                target = Path(tempfile.mkdtemp(prefix="eval-", dir=folder))
+                experiment.score(target)
+                print(target)
+            else:
+                if resume and (folder / f"round-{experiment.completed + 1:03d}").exists():
+                    raise ValueError("Resume the latest complete round")
+                server = ServerApp()
+                server.main()(experiment.execute)
+                server(experiment.grid, context(0, {}))
+                del server
         del experiment
         gc.collect()

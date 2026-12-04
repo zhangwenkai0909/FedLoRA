@@ -38,7 +38,8 @@ class PersonalizedTest(unittest.TestCase):
                 final = run / "round-020"
                 final.mkdir(parents=True)
                 cfg = {"seed": 42, "algorithm": method, "dataset": "dataset1", "rounds": 20,
-                       "smoke": False, "lr": 0.0003}
+                       "smoke": False, "lr": 0.0003,
+                       "parallel_clients": 1 if method == "centralized" else 4, "worker_cpus": 2}
                 (run / "config.json").write_text(json.dumps(cfg))
                 (final / "evaluation.json").write_text(json.dumps(dict(cfg, round=20, P=.1 if method == "local" else .3, TTP=None if method == "local" else .2)))
             rows = compare(root)

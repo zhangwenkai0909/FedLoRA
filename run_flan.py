@@ -38,6 +38,8 @@ def main():
     for key in ("model-path", "model-name", "data-root", "output", "device"):
         p.add_argument("--" + key)
     for key in (
+        "parallel-clients",
+        "worker-cpus",
         "rounds",
         "epochs",
         "central-epochs",
@@ -71,6 +73,8 @@ def main():
     args = vars(p.parse_args())
     config_path = args.pop("config", None)
     settings = tomllib.loads((config_path or DEFAULT).read_text())
+    settings["experiment"].setdefault("parallel_clients", 1)
+    settings["experiment"].setdefault("worker_cpus", 2)
     resume, evaluation = args.pop("resume", None), args.pop("evaluate", None)
     inspect = args.pop("check", False)
     report = args.pop("report", False)
@@ -117,6 +121,10 @@ def main():
         p.error("QR requires eta in [0, 1] and a finite positive epsilon")
     if cfg.optimizer != "adamw" or cfg.scheduler != "constant":
         p.error("Only AdamW with constant learning rate is implemented")
+    if type(cfg.parallel_clients) is not int or not 1 <= cfg.parallel_clients <= 8:
+        p.error("parallel_clients must be an integer between 1 and 8")
+    if type(cfg.worker_cpus) is not int or cfg.worker_cpus < 1:
+        p.error("worker_cpus must be a positive integer")
     if cfg.clients != (2 if cfg.smoke else 8):
         p.error("Full protocol uses eight clients; smoke uses two")
     if not 1 <= cfg.train_cap <= 300 or not 1 <= cfg.test_cap <= 200:

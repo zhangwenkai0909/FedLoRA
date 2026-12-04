@@ -23,55 +23,60 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data/flan"
 
 
+def tiny_config(tmp):
+    path = tmp / "model"
+    words = ["<unk>", "<s>", "</s>", "yes", "no", "the", "it", "is", "a", "?", ":", "#"]
+    tok = Tokenizer(
+        models.WordLevel({w: i for i, w in enumerate(words)}, unk_token=words[0])
+    )
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.post_processor = processors.TemplateProcessing(
+        single="<s> $A", special_tokens=[("<s>", 1)]
+    )
+    PreTrainedTokenizerFast(
+        tokenizer_object=tok, bos_token="<s>", eos_token="</s>", unk_token="<unk>"
+    ).save_pretrained(path)
+    torch.manual_seed(18)
+    LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=len(words),
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            max_position_embeddings=128,
+            bos_token_id=1,
+            eos_token_id=2,
+        )
+    ).save_pretrained(path)
+    settings = tomllib.loads((ROOT / "configs/flan.toml").read_text())
+    cfg = {**settings["experiment"], **settings["smoke"]}
+    cfg.update(
+        smoke=True,
+        device="cpu",
+        precision="fp32",
+        model_path=str(path),
+        model_name="test-fixture",
+        data_root=str(DATA),
+        output=str(tmp / "results"),
+        rounds=2,
+        max_length=32,
+        generation_tokens=2,
+        beams=2,
+        auto_length=False,
+        flex_ranks=[],
+        budget="compute_matched",
+    )
+    return cfg
+
+
 @unittest.skipUnless((DATA / "dataset1/manifest.json").is_file(), "prepare Dataset 1 in data/flan")
 class IntegrationTest(unittest.TestCase):
     def test_nine_methods_resume_and_personal_matrix(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             tmp = Path(tmp)
-            path = tmp / "model"
-            words = ["<unk>", "<s>", "</s>", "yes", "no", "the", "it", "is", "a", "?", ":", "#"]
-            tok = Tokenizer(
-                models.WordLevel({w: i for i, w in enumerate(words)}, unk_token=words[0])
-            )
-            tok.pre_tokenizer = pre_tokenizers.Whitespace()
-            tok.post_processor = processors.TemplateProcessing(
-                single="<s> $A", special_tokens=[("<s>", 1)]
-            )
-            PreTrainedTokenizerFast(
-                tokenizer_object=tok, bos_token="<s>", eos_token="</s>", unk_token="<unk>"
-            ).save_pretrained(path)
-            torch.manual_seed(18)
-            LlamaForCausalLM(
-                LlamaConfig(
-                    vocab_size=len(words),
-                    hidden_size=16,
-                    intermediate_size=32,
-                    num_hidden_layers=1,
-                    num_attention_heads=2,
-                    num_key_value_heads=1,
-                    max_position_embeddings=128,
-                    bos_token_id=1,
-                    eos_token_id=2,
-                )
-            ).save_pretrained(path)
-            settings = tomllib.loads((ROOT / "configs/flan.toml").read_text())
-            cfg = {**settings["experiment"], **settings["smoke"]}
-            cfg.update(
-                smoke=True,
-                device="cpu",
-                precision="fp32",
-                model_path=str(path),
-                model_name="test-fixture",
-                data_root=str(DATA),
-                output=str(tmp / "results"),
-                rounds=2,
-                max_length=32,
-                generation_tokens=2,
-                beams=2,
-                auto_length=False,
-                flex_ranks=[],
-                budget="compute_matched",
-            )
+            cfg = tiny_config(tmp)
             run(SimpleNamespace(**cfg), METHODS, None, None)
             for folder in (tmp / "results").iterdir():
                 method = json.loads((folder / "config.json").read_text())["algorithm"]

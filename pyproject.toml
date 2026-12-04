@@ -7,12 +7,13 @@ name = "fedlora-baselines"
 version = "0.1.0"
 description = "Federated LoRA experiments for language models"
 requires-python = ">=3.11"
-dependencies = ["flwr==1.44.0", "torch==2.8.0", "transformers==4.57.6", "safetensors>=0.4.3", "huggingface-hub>=0.34,<1"]
+dependencies = ["flwr==1.44.0", "ray==2.56.0", "torch==2.8.0", "transformers==4.57.6", "safetensors>=0.4.3", "huggingface-hub>=0.34,<1"]
 
 [tool.setuptools.packages.find]
 include = ["fedlora_lab*"]
 
 [project.optional-dependencies]
+profile = ["nvidia-ml-py>=12", "psutil>=5.9"]
 plots = ["matplotlib==3.10.7"]
 quantized = ["accelerate>=1,<2", "bitsandbytes>=0.45,<1"]
 

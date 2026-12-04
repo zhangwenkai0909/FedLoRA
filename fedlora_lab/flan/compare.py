@@ -40,7 +40,7 @@ def compare(root):
         if method not in METHODS:
             raise ValueError(f"{path}: unknown method {method}")
         protocol = {k: v for k, v in cfg.items()
-                    if k not in {"algorithm", "seed", "model_path", "data_root", "output"}}
+                    if k not in {"algorithm", "seed", "model_path", "data_root", "output", "parallel_clients", "worker_cpus"}}
         if protocols.setdefault(dataset, protocol) != protocol:
             raise ValueError(f"{path}: inconsistent settings within {dataset}")
         runs = groups[dataset, method]

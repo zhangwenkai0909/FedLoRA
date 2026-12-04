@@ -22,6 +22,7 @@ def train_round(experiment):
     steps = experiment.round * experiment.central_steps // cfg.rounds - start_step
     started = time.perf_counter()
     loss, tokens = None, 0
+    experiment.task.begin_progress(f"{experiment.label} client=pooled", steps, start_step)
     if steps:
         loss, tokens = experiment.task.train(
             rows, steps, cfg.seed, optimizer=optimizer, start=start_step, scaler=scaler

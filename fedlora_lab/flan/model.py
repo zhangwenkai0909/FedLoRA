@@ -1,6 +1,7 @@
 """Frozen causal LM, swappable Q/V adapters and response-only training."""
 
 import math
+import time
 from pathlib import Path
 
 import torch
@@ -74,6 +75,7 @@ class Projection(nn.Module):
 
 class Task:
     def __init__(self, cfg):
+        self.progress = None
         self.cfg = cfg
         self.device = torch.device(cfg.device)
         path = Path(cfg.model_path)
@@ -210,6 +212,10 @@ class Task:
             losses += self.loss_sum(rows[i : i + self.cfg.micro_batch]).item()
         return losses / sum(sum(v != -100 for v in y) for _, y in rows)
 
+    def begin_progress(self, label, steps, start=0):
+        self.progress = (label, steps, start, time.perf_counter())
+        self.last_log = 0.
+
     def train(self, rows, steps, seed, *, optimizer=None, start=0, scaler=None):
         cfg = self.cfg
         self.tokenizer.padding_side = "right"
@@ -257,6 +263,17 @@ class Task:
                     "Persistent FP16 gradient overflow; use BF16 or reduce the batch"
                 )
             tokens += count
+            if self.progress:
+                label, budget, first, began = self.progress
+                done = step + 1 - first
+                now = time.perf_counter()
+                if done in (1, budget) or now - self.last_log >= 10:
+                    elapsed = now - began
+                    peak = torch.cuda.max_memory_allocated(self.device) if self.device.type == "cuda" else 0
+                    print(f"{label} step={done}/{budget} loss={group_loss / count:.6f} "
+                          f"elapsed_s={elapsed:.2f} eta_s={elapsed * (budget - done) / done:.2f} "
+                          f"gpu_peak_bytes={peak}", flush=True)
+                    self.last_log = now
         return total_loss / tokens, tokens
 
     def scaler(self):

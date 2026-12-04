@@ -40,6 +40,18 @@ class TrainingSelectionTest(unittest.TestCase):
         self.assertEqual(self.calls("--method", "flora", "local"),
                          [(ds, ["flora", "local"]) for ds in ["dataset2", "dataset1"]])
 
+    def test_parallel_options_preserve_client_count(self):
+        for flags, expected in [([], (8, 1, 2)), (["--parallel-clients", "4"], (8, 4, 2)),
+                                (["--smoke", "--parallel-clients", "8", "--worker-cpus", "1"], (2, 8, 1))]:
+            with patch("sys.argv", ["run_flan.py", "--output", str(self.project.parent), *flags]), patch.object(run_flan, "run") as run:
+                run_flan.main()
+                cfg = run.call_args.args[0]
+                self.assertEqual((cfg.clients, cfg.parallel_clients, cfg.worker_cpus), expected)
+        with redirect_stderr(io.StringIO()):
+            for flags in (["--parallel-clients", "0"], ["--parallel-clients", "9"], ["--worker-cpus", "0"]):
+                with self.assertRaises(SystemExit):
+                    self.calls(*flags)
+
     def test_report_exports_once_for_selected_datasets(self):
         with patch("fedlora_lab.report.export", return_value=[]) as export:
             self.assertEqual(len(self.calls("--report")), 2)

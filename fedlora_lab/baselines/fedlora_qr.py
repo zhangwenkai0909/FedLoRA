@@ -38,7 +38,7 @@ def build_bases(task):
             weight = layer.base.weight
         q = public_basis(weight)
         fingerprints[name] = hashlib.sha256(q.numpy()).hexdigest()
-        bases[name] = q.to(task.device)
+        bases[name] = q
     return bases, fingerprints
 
 
@@ -99,7 +99,7 @@ def install(exp, msg, ctx):
     full = msg.content["arrays"].to_torch_state_dict()
     started = time.perf_counter()
     state = {}
-    for n in exp.layers:
+    for n in exp.task.layers:
         right_q, right_r = torch.linalg.qr(full[n + ".right"].double().T, mode="reduced")
         p, a = balanced_factors(full[n + ".left"].double(), right_q, right_r, exp.ranks[i])
         state[n + ".p"], state[n + ".a"] = p.float(), a.float()
@@ -118,11 +118,13 @@ def aggregate_and_deliver(exp, updates, sample_weights, logs):
         for i, (out, (l, r)) in enumerate(zip(payloads, factors, strict=True)):
             logs[i].setdefault("mean_self_weight_by_layer", {})[n] = own_share[i]
             out[n + ".left"], out[n + ".right"] = l, r
+    messages = []
     for i, payload in enumerate(payloads):
         arrays = ArrayRecord(payload)
         logs[i]["downlink_bytes"] += arrays.count_bytes()
-        msg = Message(RecordDict({"arrays": arrays}), dst_node_id=i + 1, message_type="train.install")
-        (reply,) = exp.grid.send_and_receive([msg])
-        if reply.has_error():
-            raise RuntimeError(str(reply.error))
+        messages.append(Message(RecordDict({"arrays": arrays}), dst_node_id=i + 1,
+                                message_type="train.install", group_id=str(exp.round)))
+    replies = exp.grid.send_and_receive(messages, {}, None, exp.label + " install")
+    for i, (reply, state) in enumerate(replies):
+        exp.private[i] = state
         logs[i].update(reply.content["metrics"])
