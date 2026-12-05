@@ -9,15 +9,17 @@ from flwr.clientapp import ClientApp
 
 from ..baselines import fedalt, feddpa, fedlora_qr
 from ..local_grid import context
-from .evaluation import evaluate
+from .evaluation import predict
 from .model import Task
 
 
 class ClientWorker:
     def __init__(self, cfg, method, shared, task=None):
         self.cfg, self.method = cfg, method
+        self.prompt_ids, self.instruction_ids = {}, {}
         if task is None:
-            torch.set_num_threads(1)  # Match the driver, including CPU QR/SVD.
+            # All actors load simultaneously, including those reserved only for evaluation.
+            torch.set_num_threads(min(cfg.train_cpu_threads, int(os.environ.get("OMP_NUM_THREADS", "1"))))
             torch.manual_seed(cfg.seed)
             task = Task(cfg)
         self.task = task
@@ -55,6 +57,7 @@ class ClientWorker:
 
     def handle(self, msg, private, base):
         i = msg.metadata.dst_node_id - 1
+        torch.set_num_threads(self.cfg.train_cpu_threads)
         self.round = int(msg.metadata.group_id)
         self.private = {} if private is None else {i: private}
         self.base = base
@@ -122,7 +125,9 @@ class ClientWorker:
               f"gpu_peak_bytes={metrics['peak_allocated_bytes']}", flush=True)
         return update, metrics
 
-    def score(self, folder, metadata, private, peers, offset, shared):
+    def score(self, jobs, metadata, state, batch, threads, sample_limit, profile):
+        torch.set_num_threads(threads)
+        private, peers, offset, shared = state
         self.activate()
         self.private = private
         cuda = self.task.device.type == "cuda"
@@ -146,9 +151,9 @@ class ClientWorker:
         try:
             if not personal:
                 self.task.configure({}, 0, 0, offset=offset)
-            result = evaluate(self.task, self.tests, folder, metadata,
-                              activate=activate if personal else None, own_task_only=self.method == "local")
-            return result, torch.cuda.max_memory_allocated(self.task.device) if cuda else 0
+            records, times = predict(self.task, self.tests, jobs, metadata, activate if personal else None,
+                                     self.prompt_ids, batch, sample_limit, profile)
+            return records, times, torch.cuda.max_memory_allocated(self.task.device) if cuda else 0
         finally:
             self.private = {}
             self.task.configure({}, 0, 0)

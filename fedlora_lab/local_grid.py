@@ -5,6 +5,8 @@ from contextlib import contextmanager
 
 from flwr.app import Context, RecordDict
 
+from .flan.protocol import ResourceBudgetError
+
 
 def context(node, cfg):
     return Context(
@@ -23,26 +25,27 @@ class LocalGrid:
         return self.clients
 
     @contextmanager
-    def workers(self, worker_class, cfg, method, shared):
-        """Only the parallel training path enters this context."""
+    def workers(self, worker_class, cfg, method, shared, count, cpus, slots):
+        """Own one cohort for training and evaluation on this node."""
         os.environ.setdefault("RAY_DEDUP_LOGS_ALLOW_REGEX", r"round=\d+/\d+")
         import ray
 
-        count = min(cfg.parallel_clients, cfg.clients)
         gpu = cfg.device.startswith("cuda")
         # Ray's resource precision is 1/10000. Round down so six actors fit on one GPU.
-        share = (10000 // count) / 10000 if gpu else 0
-        print(f"{cfg.dataset}/{method} actors={count} logical_cpus_per_actor={cfg.worker_cpus} "
+        share = (10000 // slots) / 10000 if gpu else 0
+        print(f"{cfg.dataset}/{method} actors={count} logical_cpus_per_actor={cpus} "
               f"logical_gpus_per_actor={share}", flush=True)
         owned = not ray.is_initialized()
         try:
             if owned:
                 ray.init(address="local", include_dashboard=False, num_gpus=int(gpu))
             available = ray.available_resources()
-            if available.get("CPU", 0) < cfg.worker_cpus * count or (gpu and available.get("GPU", 0) < 1):
-                raise ValueError(f"{count} actors need {cfg.worker_cpus * count} logical CPUs "
-                                 f"and {int(gpu)} GPU, Ray has {available}")
-            actor = ray.remote(num_cpus=cfg.worker_cpus, num_gpus=share,
+            if available.get("CPU", 0) < cpus * count or (gpu and available.get("GPU", 0) < 1):
+                raise ResourceBudgetError(f"{count} actors need {cpus * count} logical CPUs "
+                                          f"and {int(gpu)} GPU, Ray has {available}")
+            actor = ray.remote(num_cpus=cpus, num_gpus=share,
+                               runtime_env={"env_vars": {"OMP_NUM_THREADS": str(cpus),
+                                            "MKL_NUM_THREADS": str(cpus), "TOKENIZERS_PARALLELISM": "false"}},
                                max_restarts=0, max_task_retries=0)(worker_class)
             data = ray.put(shared)
             for _ in range(count):
@@ -85,7 +88,7 @@ class LocalGrid:
             del active[i]
             status()
 
-        if self.actors:
+        if self.worker is None:
             import ray
             from ray.util.actor_pool import ActorPool
 
@@ -98,7 +101,7 @@ class LocalGrid:
                 active[i] = ref
                 return ref
 
-            pool = ActorPool(self.actors)
+            pool = ActorPool(self.actors[:self.train_width])
             results = pool.map_unordered(submit, messages)
             status()
             try:
@@ -128,10 +131,25 @@ class LocalGrid:
             raise RuntimeError(f"{label} incomplete replies: {sorted(replies)}")
         return [replies[i] for i in sorted(replies)]
 
-    def evaluate(self, *args):
+    def evaluate(self, jobs, width, metadata, state, *options):
+        width = min(width, len(jobs))
+        groups = [jobs[i::width] for i in range(width)]
+        local = self.worker is not None
         if not self.actors:
-            return self.worker.score(*args)
+            return [self.worker.score(groups[0], metadata, state, *options)]
         import ray
+        from ray.util.actor_pool import ActorPool
 
-        ray.get([actor.park.remote() for actor in self.actors[1:]])
-        return ray.get(self.actors[0].score.remote(*args))
+        remote_count = width - int(local)
+        ray.get([a.park.remote() for a in self.actors[remote_count:]])
+        parts = []
+        if remote_count:
+            shared = ray.put(state)
+            pool = ActorPool(self.actors[:remote_count])
+            results = pool.map_unordered(lambda actor, group: actor.score.remote(
+                group, metadata, shared, *options), groups[int(local):])
+        if local:
+            parts.append(self.worker.score(groups[0], metadata, state, *options))
+        if remote_count:
+            parts.extend(results)
+        return parts

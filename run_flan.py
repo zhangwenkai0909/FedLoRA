@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from fedlora_lab.aggregation import METHODS
 from fedlora_lab.flan.data import TASKS
+from fedlora_lab.flan.protocol import DEFAULT_EXECUTION, EXECUTION, PATHS, checkpoint_settings, execution_defaults
 from fedlora_lab.flan.runner import run
 
 ROOT = Path(__file__).resolve().parent
@@ -38,6 +39,7 @@ def main():
     for key in ("model-path", "model-name", "data-root", "output", "device"):
         p.add_argument("--" + key)
     for key in (
+        *(key.replace("_", "-") for key in DEFAULT_EXECUTION),
         "parallel-clients",
         "worker-cpus",
         "rounds",
@@ -75,6 +77,8 @@ def main():
     settings = tomllib.loads((config_path or DEFAULT).read_text())
     settings["experiment"].setdefault("parallel_clients", 1)
     settings["experiment"].setdefault("worker_cpus", 2)
+    for key, default in DEFAULT_EXECUTION.items():
+        settings["experiment"].setdefault(key, default)
     resume, evaluation = args.pop("resume", None), args.pop("evaluate", None)
     inspect = args.pop("check", False)
     report = args.pop("report", False)
@@ -83,17 +87,14 @@ def main():
     checkpoint = resume or evaluation
     method_override = args.pop("method", None)
     if checkpoint:
-        saved = json.loads((checkpoint.parent.parent / "config.json").read_text())
-        if method_override not in (None, ["all"], [saved["algorithm"]]):
+        method, config = checkpoint_settings(checkpoint, settings["experiment"])
+        if method_override not in (None, ["all"], [method]):
             p.error("Checkpoint belongs to another method")
-        methods = [saved["algorithm"]]
-        datasets = [saved["dataset"]]
-        config = {
-            k: saved.get(k, settings["experiment"].get(k)) for k in (*settings["experiment"], "smoke", "auto_length", "flex_ranks")
-        }
-        if args.keys() - {"model_path", "data_root", "output"}:
+        methods = [method]
+        datasets = [config["dataset"]]
+        if args.keys() - (PATHS | EXECUTION):
             p.error(
-                "Resume/evaluation use the recorded configuration; only asset paths may be relocated"
+                "Resume/evaluation use the recorded configuration; only execution settings and asset paths may change"
             )
     else:
         plan = tomllib.loads(PROJECT.read_text())["tool"]["fedlora"]["training"]
@@ -114,6 +115,10 @@ def main():
             config.update(settings["smoke"])
     config.update(args)
     cfg = SimpleNamespace(**config)
+    try:
+        execution_defaults(cfg)
+    except ValueError as exc:
+        p.error(str(exc))
     if (cfg.keep_checkpoints < 0 or not 0 < cfg.dpa_max_weight <= 1
             or not 0 < cfg.dpa_local_weight < 1 or cfg.dpa_references < 1):
         p.error("Invalid checkpoint retention or FedDPA settings")

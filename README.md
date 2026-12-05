@@ -2,7 +2,7 @@
 
 在 Llama 3.2 1B Base 和两组 FedDPA FLAN 数据上比较九种 LoRA 方法。每组正式实验有 8 个客户端、20 轮训练，按最终轮的 ROUGE-1 报告个性化性能 P 和测试时个性化性能 TTP。
 
-[环境准备与冒烟](#环境准备与冒烟) · [正式训练](#正式训练) · [单卡性能测试](#单卡性能测试) · [结果与报告](#结果与报告) · [实验协议](#实验协议) · [本地回归测试](#本地回归测试)
+[环境准备与冒烟](#环境准备与冒烟) · [正式训练](#正式训练) · [旧实验续训与回滚](docs/evaluation-resume.md) · [单卡性能测试](#单卡性能测试) · [结果与报告](#结果与报告) · [实验协议](#实验协议) · [本地回归测试](#本地回归测试)
 
 ## 环境准备与冒烟
 
@@ -36,6 +36,7 @@ python run_flan.py --check --dataset dataset1 dataset2
 
 ```bash
 python run_flan.py --smoke --dataset dataset1 --method all --parallel-clients 2 \
+  --eval-batch-size 4 --parallel-eval-clients 2 \
   --output /root/autodl-tmp/results/smoke-ray2
 ```
 
@@ -43,7 +44,7 @@ python run_flan.py --smoke --dataset dataset1 --method all --parallel-clients 2 
 
 ### 后台训练、监控与自动关机
 
-模型和数据就绪后，在 tmux 中运行下面的脚本。默认计划包含两个数据集和九种方法，客户端串行训练。要以 4 并发启动，可先在 `configs/flan.toml` 中设置 `parallel_clients = 4`。[选择任务与并发数](#选择任务与并发数)
+首次正式训练使用下面的 tmux 脚本。当前工作区选择 Dataset 1、九种方法及 4 个训练 Worker。已有正式结果时，从原有任务计划和最近完整轮继续。参见[当前 AutoDL 实验续训、监控与回滚](docs/evaluation-resume.md)。[选择任务与并发数](#选择任务与并发数)
 
 **训练和报告导出全部成功后，脚本默认关闭整台 AutoDL 实例。** 需要保留实例时，将 `SHUTDOWN_ON_SUCCESS` 改为 `0`。任务失败时实例保持运行，错误保存在本次结果目录的 `train.log` 中。[AutoDL 后台运行说明](https://api.autodl.com/docs/daemon/) · [AutoDL 自动关机说明](https://api.autodl.com/docs/save_money/)
 
@@ -87,8 +88,8 @@ tmux new -s fedlora
 
 | 设置位置 | 控制内容 |
 |---|---|
-| [pyproject.toml](pyproject.toml) 的 `[tool.fedlora.training]` | 默认选择两个数据集和九种方法。各个「数据集 × 方法」组合依次运行，各保留一个结果子目录。 |
-| [configs/flan.toml](configs/flan.toml) 的 `[experiment]` | 模型路径、种子、训练预算和并发资源。正式训练默认 CUDA、BF16、`clients = 8`、`parallel_clients = 1`、`worker_cpus = 2`。 |
+| [pyproject.toml](pyproject.toml) 的 `[tool.fedlora.training]` | 当前选择 Dataset 1 和九种方法。各个「数据集 × 方法」组合依次运行，各保留一个结果子目录。 |
+| [configs/flan.toml](configs/flan.toml) 的 `[experiment]` | 模型路径、种子、训练预算和并发资源。正式训练默认 CUDA、BF16、`clients = 8`、`parallel_clients = 4`、`worker_cpus = 2`。 |
 | 后台脚本中的 `python run_flan.py` 命令 | 可追加参数临时覆盖相应设置。例如 `--dataset dataset2 --method fedit fedlora_qr --parallel-clients 4` 仅运行 Dataset 2 的两种方法，每轮仍有 8 个客户端。 |
 
 固定任务选择时，可将 `pyproject.toml` 中的训练计划改为以下内容。两项列表均须非空、无重复，`methods = ["all"]` 选中九种方法。显式传入 `--config` 时，该文件的 `[experiment].dataset` 提供默认数据集，`--dataset` 可进一步覆盖。
@@ -101,7 +102,19 @@ methods = ["fedit", "fedlora_qr"]
 
 `--parallel-clients` 接受 1–8。取 1 时在主进程串行训练。取 4 时，Ray ActorPool 将整轮 8 个客户端的 Flower 消息派给 4 个持久化 Actor，空闲 Actor 接手等待中的客户端。每个 Actor 独立持有一个模型，按客户端 ID 和轮次恢复参数及随机种子。服务端收齐本轮全部回复后按 ID 排序聚合。Local-LoRA 各端独立训练，Centralized 始终使用一个合并训练池。
 
-实际 Actor 数最多等于参与客户端数。每个 Actor 默认预留 2 个逻辑 CPU，4 并发需要 8 个可调度 CPU。单卡逻辑 GPU 份额约为 `1 / Actor 数`，按 Ray 的资源精度向下取整。所有 Actor 共享整卡显存，份额仅用于调度。并发训练前释放主进程的初始化模型。评估复用一个 Actor，无量化配置下其余基座暂存于 CPU，量化权重保留在原设备。主机内存还需容纳 Ray Object Store 中的编码数据及公共 QR 基。
+实际 Actor 数最多等于参与客户端数。每个 Actor 默认预留 2 个逻辑 CPU，4 并发需要 8 个可调度 CPU。单卡逻辑 GPU 份额约为 `1 / Actor 数`，按 Ray 的资源精度向下取整。所有 Actor 共享整卡显存，份额仅用于调度。并发训练前释放主进程的初始化模型。评估复用训练 Actor，默认用 1 个。个性化模型按模型所属客户端分工，共享模型按互不重叠的测试任务分工。无量化配置下闲置 Actor 的基座暂存于 CPU，量化权重保留在原设备。主机内存还需容纳 Ray Object Store 中的编码数据及公共 QR 基。
+
+### 评估并发与 CPU 线程
+
+| 参数 | 默认值 | 生效阶段 |
+|---|---:|---|
+| `--eval-batch-size` | 0 | 0 沿用训练 micro-batch，正整数单独指定每批生成样本数。 |
+| `--parallel-eval-clients` | 1 | 最多 8 个评估执行槽，实际数量受客户端数限制。训练并发数单独配置。 |
+| `--train-cpu-threads` | 1 | 每个训练 Worker 的 PyTorch CPU 线程数，也用于集中式训练。 |
+| `--aggregation-cpu-threads` | 1 | 服务端聚合，包括 FlexLoRA 的 CPU SVD。 |
+| `--eval-cpu-threads` | 1 | 每个评估执行槽的 PyTorch CPU 线程数。 |
+
+训练、聚合和评估分阶段执行。Ray 按同时活跃的 Worker 预留逻辑 CPU，PyTorch 在进入相应阶段时切换线程数。18 vCPU 下，4 个评估 Worker 各用 4 线程需要 16 个线程，各用 8 线程则超额。服务端按模型归属、测试端和原始样本编号核对预测后统一写文件。日志中的 `eval_owner`、`task`、`samples`、`elapsed_s`、`eta_s` 为当前评估执行槽的进度。共享模型的 owner 显示为 None。
 
 ### 从检查点恢复
 
@@ -112,11 +125,19 @@ python run_flan.py --resume /path/to/run/round-012/checkpoint.pt
 python run_flan.py --evaluate /path/to/run/round-020/checkpoint.pt
 ```
 
-服务端在客户端结果收齐、聚合和评估完成后保存完整轮，默认保留最近两轮权重，逐轮预测和指标持续保留。`--keep-checkpoints 0` 保留全部权重，单个稠密 FP32 Q/V 更新约 320 MiB。恢复时校验代码、模型、数据、并发配置、Ray 版本和运行环境签名，模型和数据目录可用参数重新指定。若任务含多个方法，先续跑中断的方法，再在同一结果根目录补跑尚未开始的组合。
+服务端在客户端结果收齐、聚合和评估完成后保存完整轮，默认保留最近两轮权重，逐轮预测和指标持续保留。`--keep-checkpoints 0` 保留全部权重，单个稠密 FP32 Q/V 更新约 320 MiB。恢复时先验证原始完整签名，再检查模型、数据、协议、源码和运行环境。已登记源码版本之间的迁移或执行参数切换，要用新设置重评最近完整轮，核对全部逐样本文本和指标后才开始下一轮。每次迁移留存独立审计目录。模型和数据目录可以重定位。针对 formal-PbGW5gKG 的快照、性能扫描、续训和回滚命令见[操作手册](docs/evaluation-resume.md)。
 
 ## 单卡性能测试
 
-在 AutoDL 同一张空闲 GPU 上比较 1、2、4、6 并发。每档都训练同一批 8 个客户端，完成 FedIT 第一轮的 1,200 个优化步。默认每 Actor 预留 2 个逻辑 CPU，6 并发需要 12 个可调度 CPU，也可用 `--worker-cpus` 为整组测量统一指定预留量。
+**只测评估**时运行下列命令。示例使用已有 FedDPA 权重，每个组合评估前 4 个模型在前 4 个任务上各 16 条样本，共 256 次预测。性能对照取同一子集，以原训练 micro-batch、1 个执行槽和 1 个线程重新计时；文本和 ROUGE 差异对照旧轮真实保存的预测。完整参数扫描与指标说明见[评估性能测试](docs/evaluation-resume.md#评估性能测试)。
+
+```bash
+python profile_evaluation.py --checkpoint "$CKPT" --output /root/autodl-tmp/results/eval-profiles \
+  --clients 4 --samples-per-task 16 --eval-batch-size 4 8 16 32 \
+  --parallel-eval-clients 1 2 4 --eval-cpu-threads 1 2 4 8
+```
+
+**只测训练**时使用原有的 FedIT 性能入口。在 AutoDL 同一张空闲 GPU 上比较 1、2、4、6 并发。每档都训练同一批 8 个客户端，完成 FedIT 第一轮的 1,200 个优化步。默认每 Actor 预留 2 个逻辑 CPU，6 并发需要 12 个可调度 CPU，也可用 `--worker-cpus` 为整组测量统一指定预留量。
 
 ```bash
 python profile_fedit_memory.py --dataset dataset1 --concurrency 1 2 4 6 \
@@ -140,11 +161,11 @@ python profile_fedit_memory.py --dataset dataset1 --concurrency 1 2 4 6 \
 
 | 位置 | 文件与用途 |
 |---|---|
-| 结果根目录 | `comparison.csv` 汇总每种方法的最终 P、TTP 及相对对照的差值。`task-plans/` 记录每次启动生效的数据集、方法和种子。 |
+| 结果根目录 | `comparison.csv` 汇总每种方法的最终 P、TTP 及相对对照的差值。`task-plans/` 记录任务计划，`execution_manifest.json` 给出各方法、各轮的完整配置和源码指纹。 |
 | 结果根目录，按数据集 | `table_dataset1.csv`、`table_dataset1.png` 展示八项任务及 Average，`convergence_dataset1.png` 并排展示 P、TTP。Dataset 2 文件名对应使用 `dataset2`。 |
 | 结果根目录，按指标 | `convergence_P.png`、`convergence_TTP.png` 从第 1 轮开始，按数据集分面。只运行 Local-LoRA 时导出 P 图。 |
 | 方法子目录 | `config.json` 保存参数、哈希与环境，`budget.json` 保存训练样本数、步数、秩和公共基大小。 |
-| 方法子目录的 `round-XXX/` | `evaluation.json` 保存评估矩阵和指标，`predictions.jsonl` 保存逐样本预测、参考答案与分数，`round.json` 保存各端训练与通信统计，`checkpoint.pt` 用于恢复与重评。 |
+| 方法子目录的 `round-XXX/` | `evaluation.json` 保存评估矩阵和指标，`predictions.jsonl` 保存逐样本预测、参考答案与分数，`round.json` 保存各端训练与通信统计，`checkpoint.pt` 用于恢复与重评。新版另存 `execution.json` 和 `evaluation_profile.json`。 |
 
 ### 读 P 和 TTP
 
@@ -188,7 +209,7 @@ python profile_fedit_memory.py --dataset dataset1 --concurrency 1 2 4 6 \
 | 优化器 | AdamW、恒定学习率 0.0003、weight decay 0、梯度裁剪 1 |
 | 联邦预算 | 全员参与，20 轮，每端每轮 10 epoch，micro-batch 4、累积 5、有效 batch 20 |
 | 集中式预算 | compute_matched，合并训练池并保留优化器；20 个评估点。每条基线每组均为 24,000 次优化更新、480,000 次训练样本访问 |
-| 生成 | 确定性 4-beam，开启 KV cache；每组上限为 max(128, 该组训练答案最大 token 数含 EOS)，对同组所有方法固定 |
+| 生成 | 确定性 4-beam，开启 KV cache；每组上限为 max(配置的 generation_tokens, 该组训练答案最大 token 数含 EOS)，当前配置下限 160，对同组所有方法固定 |
 
 每端每轮 150 个优化步，FedDPA 的两个阶段共享这份预算。主比较的训练步数和数据访问量相同。`paper_aligned`（集中式 50 epoch）、异构秩和量化实验使用独立结果目录。
 

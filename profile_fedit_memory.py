@@ -64,7 +64,7 @@ def benchmark(cfg, splits, levels, output):
             exp = Experiment(trial, Task(trial), splits, "fedit", root)
             exp.round = 1
             exp.val = [[] for _ in splits]  # Training-only interval for every concurrency level.
-            with exp.execution(count > 1):
+            with exp.execution(count > 1, eval_width=1, eval_threads=1):
                 with sample_device(gpu.uuid) as device_stats:
                     started = time.perf_counter()
                     _, logs = exp.collect_clients()
@@ -131,7 +131,7 @@ def main():
         parser.error("This measurement requires a visible CUDA GPU and device=cuda in the config")
 
     torch.manual_seed(cfg.seed)
-    torch.set_num_threads(1)
+    torch.set_num_threads(getattr(cfg, "train_cpu_threads", 1))
     splits = select_splits(validate(Path(cfg.data_root) / cfg.dataset, cfg.dataset), cfg)
     output = args.output or Path(cfg.output) / "memory-profiles"
     output.mkdir(parents=True, exist_ok=True)
@@ -141,7 +141,7 @@ def main():
     task = Task(cfg)
     exp = Experiment(cfg, task, splits, "fedit", output)
     print(f"Profiling FedIT {cfg.dataset} client {args.client}, {exp.local_steps[args.client]} steps", flush=True)
-    with exp.execution(False):
+    with exp.execution(False, eval_width=1, eval_threads=1):
         memory = measure_client(exp, args.client)
     result = dict(method="fedit", dataset=cfg.dataset, client=args.client,
                   task=TASKS[cfg.dataset][args.client], round=1, device=torch.cuda.get_device_name(task.device),

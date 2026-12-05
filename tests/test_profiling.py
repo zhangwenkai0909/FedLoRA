@@ -11,11 +11,31 @@ import torch
 
 from fedlora_lab.flan.data import select_splits, validate
 from fedlora_lab.flan.profiling import sample_device
+from fedlora_lab.flan.runner import run
+from profile_evaluation import sweep
 from profile_fedit_memory import benchmark
 from test_flan_integration import DATA, tiny_config
 
 
 class ProfilingTest(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for parallel evaluation profiling")
+    @unittest.skipUnless(importlib.util.find_spec("pynvml"), "install the profile extra for GPU telemetry")
+    def test_cuda_evaluation_sweep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = tiny_config(root)
+            cfg.update(device="cuda", precision="auto", parallel_clients=2, worker_cpus=1)
+            run(SimpleNamespace(**cfg), ["feddpa"], None, None)
+            checkpoint, = root.glob("results/feddpa-*/round-002/checkpoint.pt")
+            def benchmark_evaluation(exp):
+                return sweep(exp, checkpoint, root, [2, 4], [1, 2], [1], 2, 2)
+            path = run(SimpleNamespace(**cfg), ["feddpa"], None, checkpoint, benchmark=benchmark_evaluation)
+            for trial in json.loads(path.read_text())["runs"]:
+                self.assertEqual(trial["status"], "complete")
+                self.assertEqual(trial["comparison"]["samples"], 8)
+                self.assertGreater(trial["device_peak_used_bytes"], 0)
+                self.assertGreater(trial["generated_tokens_per_second"], 0)
+
     def test_device_sampler_uses_physical_uuid_and_propagates_failures(self):
         nvml = Mock()
         nvml.nvmlDeviceGetMemoryInfo.return_value.used = 12345

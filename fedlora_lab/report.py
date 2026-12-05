@@ -12,6 +12,7 @@ from pathlib import Path
 from .convergence import STYLES, draw_curves, load_history, plot_convergence
 from .flan.compare import compare, selected_runs
 from .flan.data import TASKS
+from .flan.protocol import execution_history
 
 HEADINGS = {
     "dataset1": ("Paraphrase", "Entailment", "Structure\nto text", "Text\nformatting",
@@ -135,6 +136,8 @@ def export(root):
     # Render the full report before replacing any existing output.
     with tempfile.TemporaryDirectory(dir=root) as scratch:
         stage = Path(scratch)
+        executions = {p.parent.name: execution_history(p.parent, cfg) for p, cfg in selected_runs(root)}
+        (stage / "execution_manifest.json").write_text(json.dumps(executions, indent=2))
         with (stage / "comparison.csv").open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=summaries[0])
             writer.writeheader()

@@ -54,6 +54,8 @@ def tiny_config(tmp):
     cfg = {**settings["experiment"], **settings["smoke"]}
     cfg.update(
         smoke=True,
+        parallel_clients=1,
+        worker_cpus=1,
         device="cpu",
         precision="fp32",
         model_path=str(path),

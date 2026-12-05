@@ -33,7 +33,8 @@ class ParallelTrainingTest(unittest.TestCase):
             for count in (1, 2):
                 out = Path(tmp) / str(count)
                 roots.append(out)
-                cfg.update(parallel_clients=count, output=str(out))
+                cfg.update(parallel_clients=count, parallel_eval_clients=count,
+                           eval_batch_size=1 if count == 1 else 3, output=str(out))
                 run(SimpleNamespace(**cfg), METHODS, None, None)
                 self.assertFalse(ray.is_initialized())
             self.assertIn("running=[0, 1] queued=[2]", stdout.getvalue())
@@ -55,6 +56,10 @@ class ParallelTrainingTest(unittest.TestCase):
                             self.assertEqual(metrics[field], expected[field])
                         evals = [json.loads((d / "evaluation.json").read_text()) for d in (a, b)]
                         self.assertEqual(evals[0]["cross_client_matrix"], evals[1]["cross_client_matrix"])
+                        predictions = [[{k: v for k, v in json.loads(line).items() if k != "experiment_id"}
+                                        for line in (d / "predictions.jsonl").read_text().splitlines()]
+                                       for d in (a, b)]
+                        self.assertEqual(*predictions)
                         logs = metrics["training"]
                         for row, wanted in zip(logs, expected["training"], strict=True):
                             for field in ("steps", "tokens", "examples", "trainable_parameters",

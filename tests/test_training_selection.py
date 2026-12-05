@@ -41,7 +41,8 @@ class TrainingSelectionTest(unittest.TestCase):
                          [(ds, ["flora", "local"]) for ds in ["dataset2", "dataset1"]])
 
     def test_parallel_options_preserve_client_count(self):
-        for flags, expected in [([], (8, 1, 2)), (["--parallel-clients", "4"], (8, 4, 2)),
+        defaults = run_flan.tomllib.loads(run_flan.DEFAULT.read_text())["experiment"]
+        for flags, expected in [([], (8, defaults["parallel_clients"], defaults["worker_cpus"])), (["--parallel-clients", "4"], (8, 4, 2)),
                                 (["--smoke", "--parallel-clients", "8", "--worker-cpus", "1"], (2, 8, 1))]:
             with patch("sys.argv", ["run_flan.py", "--output", str(self.project.parent), *flags]), patch.object(run_flan, "run") as run:
                 run_flan.main()

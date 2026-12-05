@@ -1,6 +1,7 @@
 """FedDPA-T with a private phase, shared phase and instance-wise inference."""
 
 import random
+import time
 
 import torch
 import torch.nn.functional as F
@@ -24,15 +25,13 @@ def train(exp, i, shared, steps, seed):
 
 
 @torch.inference_mode()
-def instruction_features(task, rows):
-    ids = [task.tokenizer.encode(prompt({"instruction": row["instruction"]}),
-                                 add_special_tokens=True)[-task.cfg.max_length:] for row in rows]
+def instruction_features(task, ids):
     inputs = task.tokenizer.pad({"input_ids": ids}, padding=True, return_tensors="pt").to(task.device)
     mask = inputs.attention_mask
     positions = (mask.cumsum(1) - 1).clamp_min(0)
     hidden = task.model.model(**inputs, position_ids=positions, use_cache=False).last_hidden_state
     last = (mask * torch.arange(mask.shape[1], device=mask.device)).max(1).values
-    return F.normalize(hidden[torch.arange(len(rows), device=mask.device), last].float(), dim=-1)
+    return F.normalize(hidden[torch.arange(len(ids), device=mask.device), last].float(), dim=-1)
 
 
 class InstanceMixer:
@@ -45,10 +44,24 @@ class InstanceMixer:
         self.maximum = exp.cfg.dpa_max_weight
         self.task.model.eval()
         self.set_weight(0.0)  # Paper section 4.3 uses the shared adapter for retrieval.
-        rows = exp.train_rows[owner]
-        size = exp.cfg.micro_batch
-        self.features = torch.cat([instruction_features(self.task, rows[i:i + size])
-                                   for i in range(0, len(rows), size)])
+        self.tests = exp.tests
+        self.cache = exp.instruction_ids
+        self.tokenization_seconds = 0.
+        self.size = exp.cfg.micro_batch
+        self.queries = {}
+        ids = self.ids(("train", owner), exp.train_rows[owner])
+        self.features = torch.cat([instruction_features(self.task, ids[i:i + self.size])
+                                   for i in range(0, len(ids), self.size)])
+
+    def ids(self, key, rows):
+        if key not in self.cache:
+            start = time.perf_counter()
+            encoded = self.task.tokenizer([prompt({"instruction": r["instruction"]}) for r in rows],
+                                          add_special_tokens=True, padding=False, truncation=False,
+                                          return_attention_mask=False)["input_ids"]
+            self.cache[key] = [ids[-self.task.cfg.max_length:] for ids in encoded]
+            self.tokenization_seconds += time.perf_counter() - start
+        return self.cache[key]
 
     def set_weight(self, weight):
         for layer in self.task.layers.values():
@@ -56,7 +69,16 @@ class InstanceMixer:
 
     def prepare(self, batch, client, begin):
         self.set_weight(0.0)  # Paper section 4.3 uses the shared adapter for retrieval.
-        query = instruction_features(self.task, batch)
+        # Keep the original micro-batch boundaries for retrieval, even for a different
+        # generation batch or a truncated benchmark. Only token IDs survive this owner/round.
+        ids = self.ids(("test", client), self.tests[client])
+        first = begin - begin % self.size
+        parts = []
+        for pos in range(first, begin + len(batch), self.size):
+            if (client, pos) not in self.queries:
+                self.queries[client, pos] = instruction_features(self.task, ids[pos:pos + self.size])
+            parts.append(self.queries[client, pos])
+        query = torch.cat(parts)[begin-first:begin-first+len(batch)]
         available = len(self.features)
         indices = [random.Random(f"{self.seed}/{client}/{begin + j}").sample(
             range(available), min(self.count, available)) for j in range(len(batch))]

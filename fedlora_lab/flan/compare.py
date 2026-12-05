@@ -9,6 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from ..aggregation import METHODS
+from .protocol import protocol as experiment_protocol, execution_history
 
 
 def selected_runs(root):
@@ -39,8 +40,8 @@ def compare(root):
         dataset, method, seed = cfg["dataset"], cfg["algorithm"], cfg["seed"]
         if method not in METHODS:
             raise ValueError(f"{path}: unknown method {method}")
-        protocol = {k: v for k, v in cfg.items()
-                    if k not in {"algorithm", "seed", "model_path", "data_root", "output", "parallel_clients", "worker_cpus"}}
+        execution_history(path.parent, cfg)
+        protocol = {k: v for k, v in experiment_protocol(cfg).items() if k not in {"algorithm", "seed"}}
         if protocols.setdefault(dataset, protocol) != protocol:
             raise ValueError(f"{path}: inconsistent settings within {dataset}")
         runs = groups[dataset, method]

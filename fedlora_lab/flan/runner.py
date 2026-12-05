@@ -4,6 +4,7 @@ import gc
 import hashlib
 import json
 import math
+import os
 import platform
 import tempfile
 import time
@@ -21,6 +22,8 @@ from ..baselines import centralized, fedalt, fedlora_qr, local
 from ..local_grid import LocalGrid, context
 from .data import TASKS, select_splits, validate
 from .client import ClientWorker
+from .evaluation import compare_predictions, finish, jobs_for
+from .protocol import ResourceBudgetError, cpu_capacity, digest, execution_defaults, protocol, signature, verify
 from .model import Task, encode
 
 
@@ -45,6 +48,7 @@ def dump(path, obj):
 
 class Experiment:
     def __init__(self, cfg, task, data, method, folder):
+        execution_defaults(cfg)
         self.cfg, self.task, self.method, self.folder = cfg, task, method, folder
         self.train = [[encode(task.tokenizer, r, cfg.max_length) for r in c["train"]] for c in data]
         self.val = [
@@ -54,7 +58,13 @@ class Experiment:
         self.private = {}
         self.qr_bases, self.qr_fingerprints = {}, {}
         if method == "fedlora_qr":
-            self.qr_bases, self.qr_fingerprints = fedlora_qr.build_bases(task)
+            # QR basis fingerprints bind the exact legacy single-thread decomposition.
+            previous_threads = torch.get_num_threads()
+            try:
+                torch.set_num_threads(1)
+                self.qr_bases, self.qr_fingerprints = fedlora_qr.build_bases(task)
+            finally:
+                torch.set_num_threads(previous_threads)
         self.peers = [{} for _ in data]
         self.tests = [c["test"] for c in data]
         self.ranks = [cfg.rank] * cfg.clients
@@ -86,22 +96,42 @@ class Experiment:
         return f"{self.cfg.dataset}/{self.method} round={self.round}/{self.cfg.rounds}"
 
     @contextmanager
-    def execution(self, parallel):
+    def execution(self, parallel, *, eval_width=None, eval_threads=None, evaluation_only=False):
+        cfg = self.cfg
+        eval_width = min(eval_width or cfg.parallel_eval_clients, cfg.clients)
+        eval_threads = eval_threads or cfg.eval_cpu_threads
+        train_width = min(cfg.parallel_clients, cfg.clients) if parallel and not evaluation_only else 1
+        slots = max(train_width, eval_width)
+        remote_count = slots if parallel else slots - 1
+        self.grid.train_width = train_width
+        # Phase budgets are shared on this dedicated single node. Reserve enough total Ray
+        # CPUs for the busiest phase, even when fewer eval actors use more threads each.
+        remote_eval = eval_width if parallel else eval_width - 1
+        remote_train = train_width if parallel and not evaluation_only else 0
+        cpus = max(cfg.worker_cpus, math.ceil(remote_eval * eval_threads / max(1, remote_count)),
+                   math.ceil(remote_train * cfg.train_cpu_threads / max(1, remote_count)))
+        reservation = remote_count * cpus + (0 if parallel else eval_threads)
+        need = max(reservation, eval_width * eval_threads,
+                   1 if evaluation_only else max(cfg.aggregation_cpu_threads, train_width * cfg.train_cpu_threads))
+        if need > cpu_capacity():
+            raise ResourceBudgetError(f"Phase requires {need} CPUs, process quota/affinity allows {cpu_capacity()}")
         shared = dict(train=self.train, val=self.val, train_rows=self.train_rows, tests=self.tests,
                       ranks=self.ranks, local_steps=self.local_steps, qr_bases=self.qr_bases)
         if parallel:
             self.task = None
             gc.collect()
-            if self.cfg.device.startswith("cuda"):
+            if cfg.device.startswith("cuda"):
                 torch.cuda.empty_cache()
-            with self.grid.workers(ClientWorker, self.cfg, self.method, shared):
-                yield
         else:
-            self.grid.worker = ClientWorker(self.cfg, self.method, shared, self.task)
-            try:
+            self.grid.worker = ClientWorker(cfg, self.method, shared, self.task)
+        try:
+            if remote_count:
+                with self.grid.workers(ClientWorker, cfg, self.method, shared, remote_count, cpus, slots):
+                    yield
+            else:
                 yield
-            finally:
-                self.grid.worker = None
+        finally:
+            self.grid.worker = None
 
     def count(self):
         return sum(p.numel() for p in self.task.model.parameters() if p.requires_grad)
@@ -173,6 +203,7 @@ class Experiment:
 
     def federate(self):
         updates, logs = self.collect_clients()
+        torch.set_num_threads(self.cfg.aggregation_cpu_threads)
         start = time.perf_counter()
         total = sum(map(len, self.train))
         weights = [len(rows) / total for rows in self.train]
@@ -192,7 +223,16 @@ class Experiment:
                 s.b = s.b[:, : max(self.ranks)].contiguous().clone()
         return logs, time.perf_counter() - start
 
-    def score(self, folder):
+    @property
+    def eval_mode(self):
+        if self.method == "local":
+            return "local"
+        if self.method in ("fedalt", "fedlora_qr") or (self.method == "feddpa" and self.private):
+            return "personalized"
+        return "global"
+
+    def score(self, folder, *, clients=None, samples=None, batch=None, width=None, threads=None, profile=False):
+        torch.set_num_threads(threads or self.cfg.eval_cpu_threads)
         offset = {}
         if self.method not in ("fedalt", "local", "fedlora_qr"):
             if self.method != "feddpa" or len(self.private) < self.cfg.clients:
@@ -200,26 +240,46 @@ class Experiment:
         shared = {}
         if self.method == "feddpa":
             shared = {f"{n}.{k}": getattr(s, k) for n, s in self.layers.items() for k in ("a", "b")}
-        return self.grid.evaluate(folder, self.metadata(), self.private, self.peers, offset, shared)
+        splits = self.tests[:clients]
+        mode, metadata = self.eval_mode, self.metadata()
+        jobs = jobs_for(mode, len(splits))
+        parts = self.grid.evaluate(jobs, width or self.cfg.parallel_eval_clients, metadata,
+                                   (self.private, self.peers, offset, shared),
+                                   batch or self.cfg.eval_batch_size or self.cfg.micro_batch,
+                                   threads or self.cfg.eval_cpu_threads, samples, profile)
+        return finish(parts, splits, mode, folder, metadata, samples)
 
     def restore(self, checkpoint):
         if self.qr_bases and checkpoint.get("qr_fingerprints") != self.qr_fingerprints:
             raise ValueError("Cannot restore P in a different public QR basis")
         self.completed = checkpoint["round"]
         self.round = self.completed
+        if not 1 <= self.completed <= self.cfg.rounds or checkpoint["layers"].keys() != self.layers.keys():
+            raise ValueError("Checkpoint round or layer set mismatch")
         for n, s in self.layers.items():
             s.a, s.b, s.delta = checkpoint["layers"][n]
-        self.private = checkpoint.get("private", {})
-        self.peers = checkpoint.get("peers", self.peers)
+        self.private, self.peers = checkpoint["private"], checkpoint["peers"]
+        owners = set(range(self.cfg.clients)) if self.method in ("local", "fedalt", "fedlora_qr") else set()
+        if self.method == "feddpa" and self.completed > 1:
+            owners = {i for i, steps in enumerate(self.local_steps) if steps // 2}
+        if set(self.private) != owners or len(self.peers) != self.cfg.clients:
+            raise ValueError("Incomplete checkpoint client state")
         self.merged = checkpoint["client_base"]
         self.merged_version = checkpoint["client_version"]
         self.opt_state, self.scaler_state = checkpoint["optimizer"], checkpoint["scaler"]
+        if self.method == "centralized" and (self.opt_state is None or self.scaler_state is None):
+            raise ValueError("Incomplete centralized optimizer/scaler checkpoint state")
 
     def execute(self, grid, ctx):
         self.grid = grid
         started = time.perf_counter()
         cuda = self.cfg.device.startswith("cuda")
         for self.round in range(self.completed + 1, self.cfg.rounds + 1):
+            torch.set_num_threads(self.cfg.train_cpu_threads)
+            if self.grid.actors:
+                import ray
+                active_train = self.grid.train_width if self.grid.worker is None else 0
+                ray.get([a.park.remote() for a in self.grid.actors[active_train:]])
             round_start = time.perf_counter()
             print(f"{self.label} started", flush=True)
             if cuda:
@@ -267,11 +327,13 @@ class Experiment:
                         "P": result["P"], "TTP": result["TTP"],
                     },
                 )
+                dump(stage / "execution.json", self.audit)
                 torch.save(
                     dict(
                         private=self.private, peers=self.peers, qr_fingerprints=self.qr_fingerprints,
                         round=self.round,
-                        signature=self.signature,
+                        signature=self.signature, run_config=self.audit["config"],
+                        origin_signature=self.audit["origin_signature"],
                         layers={n: (s.a, s.b, s.delta) for n, s in self.layers.items()},
                         optimizer=self.opt_state,
                         scaler=self.scaler_state,
@@ -281,7 +343,7 @@ class Experiment:
                     stage / "checkpoint.pt",
                 )
                 stage.rename(destination)
-            if self.cfg.keep_checkpoints > 0 and self.round > self.cfg.keep_checkpoints:
+            if self.cfg.keep_checkpoints > 0 and self.round - self.cfg.keep_checkpoints > self.completed:
                 old = self.folder / f"round-{self.round - self.cfg.keep_checkpoints:03d}" / "checkpoint.pt"
                 old.unlink(missing_ok=True)
             wall = time.perf_counter() - started
@@ -292,11 +354,13 @@ class Experiment:
                   f"{destination}: ROUGE-1 {result['mean_rouge1']:.4f}", flush=True)
 
 
-def run(cfg, methods, resume, evaluation, inspect=False):
+def run(cfg, methods, resume, evaluation, inspect=False, *, benchmark=None):
+    execution_defaults(cfg)
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     for name in ("model_path", "data_root", "output"):
         setattr(cfg, name, str(Path(getattr(cfg, name)).expanduser().resolve()))
     torch.manual_seed(cfg.seed)
-    torch.set_num_threads(1)
+    torch.set_num_threads(cfg.train_cpu_threads)
     path = Path(cfg.model_path)
     if not (path / "config.json").is_file():
         raise FileNotFoundError(
@@ -370,7 +434,7 @@ def run(cfg, methods, resume, evaluation, inspect=False):
         target_modules=["q_proj", "v_proj"],
         template="alpaca_short",
         loss="response_and_eos",
-        framework=torch.__version__,
+        framework=str(torch.__version__),
     )
     if inspect:
         print(
@@ -402,20 +466,34 @@ def run(cfg, methods, resume, evaluation, inspect=False):
             else Path(tempfile.mkdtemp(prefix=method + "-", dir=output))
         )
         config = {**cfg_dict, "algorithm": method}
-        signature = hashlib.sha256(
-            json.dumps(
-                {k: v for k, v in config.items() if k not in ("model_path", "data_root", "output")},
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        full_signature = signature(config)
         if task is None:
             task = Task(cfg)
         experiment = Experiment(cfg, task, splits, method, folder)
-        experiment.signature = signature
+        experiment.signature = full_signature
+        experiment.audit = dict(config=config, signature=full_signature, source_digest=digest(config["code_files"]),
+                                protocol_digest=digest(protocol(config)), origin_signature=full_signature)
+        needs_check = False
         if existing:
             checkpoint = torch.load(existing, map_location="cpu", weights_only=True)
-            if checkpoint["signature"] != signature:
-                raise ValueError("Checkpoint protocol, model, device or data mismatch")
+            origin = json.loads((folder / "config.json").read_text())
+            previous = verify(checkpoint, origin, config)
+            experiment.audit["origin_signature"] = signature(origin)
+            if "run_config" in checkpoint:
+                audit_record = json.loads((existing.parent / "execution.json").read_text())
+                if (audit_record["signature"] != checkpoint["signature"] or previous != audit_record["config"]
+                        or audit_record["origin_signature"] != checkpoint["origin_signature"]):
+                    raise ValueError("Checkpoint and round execution record mismatch")
+            if existing.parent.name != f"round-{checkpoint['round']:03d}":
+                raise ValueError("Checkpoint round mismatch")
+            if resume and any(p.is_dir() and p.name[6:].isdigit() and int(p.name[6:]) > checkpoint["round"]
+                              for p in folder.glob("round-*")):
+                raise ValueError("Resume the latest complete round")
+            if checkpoint["signature"] != full_signature:
+                experiment.audit.update(previous_config=previous, previous_signature=checkpoint["signature"],
+                                        previous_source_digest=digest(previous["code_files"]),
+                                        restored_round=checkpoint["round"])
+                needs_check = True
             experiment.restore(checkpoint)
             del checkpoint
         else:
@@ -435,18 +513,38 @@ def run(cfg, methods, resume, evaluation, inspect=False):
                 ),
             )
         print(f"Experiment: {folder}", flush=True)
-        parallel = min(cfg.parallel_clients, cfg.clients) > 1 and method != "centralized" and not evaluation
+        if benchmark is not None:
+            task = None  # Allow execution() to release the GPU bootstrap before Ray starts.
+            return benchmark(experiment)
+        parallel = (cfg.parallel_eval_clients > 1 if evaluation else
+                    min(cfg.parallel_clients, cfg.clients) > 1 and method != "centralized")
         if parallel:
             # Release the bootstrap model before the first actor allocates its model.
             task = None
-        with experiment.execution(parallel):
+        with experiment.execution(parallel, evaluation_only=bool(evaluation)):
             if evaluation:
                 target = Path(tempfile.mkdtemp(prefix="eval-", dir=folder))
                 experiment.score(target)
+                dump(target / "execution.json", experiment.audit)
+                if (existing.parent / "predictions.jsonl").is_file():
+                    diff = compare_predictions(existing.parent, target, experiment.tests, experiment.eval_mode)
+                    dump(target / "comparison.json", diff)
+                    print(f"Re-evaluation changed {diff['changed_texts']}/{diff['samples']} texts; "
+                          f"P delta={diff['P_delta']} TTP delta={diff['TTP_delta']}", flush=True)
                 print(target)
             else:
-                if resume and (folder / f"round-{experiment.completed + 1:03d}").exists():
-                    raise ValueError("Resume the latest complete round")
+                if resume and needs_check and experiment.completed < cfg.rounds:
+                    target = Path(tempfile.mkdtemp(prefix="migration-", dir=folder))
+                    dump(target / "execution.json", experiment.audit)
+                    result, _ = experiment.score(target)
+                    diff = compare_predictions(existing.parent, target, experiment.tests, experiment.eval_mode)
+                    historical = json.loads((existing.parent / "evaluation.json").read_text())
+                    diff["same_saved_metrics"] = all(result[k] == historical[k] for k in
+                        ("P", "TTP", "cross_client_matrix", "mean_rouge1", "worst_rouge1", "std_rouge1"))
+                    dump(target / "comparison.json", diff)
+                    if diff["changed_texts"] or diff["max_sample_rouge1_delta"] or not diff["same_saved_metrics"]:
+                        raise ValueError(f"Migration evaluation differs from completed round; see {target}")
+                    experiment.audit["migration_check"] = target.name
                 server = ServerApp()
                 server.main()(experiment.execute)
                 server(experiment.grid, context(0, {}))
